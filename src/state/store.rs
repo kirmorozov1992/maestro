@@ -50,6 +50,14 @@ pub(crate) enum AssignmentStartOutcome {
 }
 
 impl QueuedAssignment {
+    pub(crate) const fn new(job_id: JobId, agent_id: AgentId, allocation_id: AllocationId) -> Self {
+        Self {
+            job_id,
+            agent_id,
+            allocation_id,
+        }
+    }
+
     pub(crate) const fn job_id(self) -> JobId {
         self.job_id
     }

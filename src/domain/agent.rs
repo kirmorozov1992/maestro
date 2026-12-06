@@ -1,5 +1,5 @@
 use crate::domain::{AgentId, Timestamp};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Agent {
@@ -18,6 +18,22 @@ impl Agent {
             last_heartbeat_at: registered_at,
             health: AgentHealth::Healthy,
             availability: AgentAvailability::Idle,
+        }
+    }
+
+    pub(crate) fn from_persisted(
+        id: AgentId,
+        address: String,
+        last_heartbeat_at: Timestamp,
+        health: AgentHealth,
+        availability: AgentAvailability,
+    ) -> Self {
+        Self {
+            id,
+            address,
+            last_heartbeat_at,
+            health,
+            availability,
         }
     }
 
@@ -54,14 +70,14 @@ impl Agent {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentHealth {
     Healthy,
     Unhealthy,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentAvailability {
     Idle,

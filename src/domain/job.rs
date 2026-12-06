@@ -85,7 +85,7 @@ impl Job {
         self.terminal_result
     }
 
-    pub(super) fn terminal_allocation(&self) -> Option<(AllocationId, AgentId)> {
+    pub(crate) fn terminal_allocation(&self) -> Option<(AllocationId, AgentId)> {
         self.terminal_allocation
     }
 
