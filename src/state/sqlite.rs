@@ -4,7 +4,7 @@ use crate::domain::{
     AllocationLifecycleState, AllocationStatus, ApplyOutcome, Job, JobEvent, JobId,
     JobLifecycleState, JobSpec, JobStatus, LostReason, TerminalResult, Timestamp, apply_event,
 };
-use crate::state::store::{AssignmentStartOutcome, QueuedAssignment};
+use crate::state::store::{AssignmentStartOutcome, QueuedAssignment, StopCommand};
 use serde::{Serialize, de::DeserializeOwned};
 use sqlx::{
     Row, SqlitePool,
@@ -812,6 +812,396 @@ impl SqliteStateStore {
         Ok(AssignmentStartOutcome::Started)
     }
 
+    pub(crate) async fn append_event(
+        &self,
+        event: &JobEvent,
+    ) -> Result<ApplyOutcome, StorageError> {
+        let mut transaction = self.pool.begin().await.map_err(StorageError::from_sqlx)?;
+        let outcome =
+            apply_events_in_transaction(&mut transaction, std::slice::from_ref(event)).await?;
+        transaction
+            .commit()
+            .await
+            .map_err(StorageError::from_sqlx)?;
+        Ok(outcome)
+    }
+
+    pub(crate) async fn append_agent_event(
+        &self,
+        event: &JobEvent,
+        now: Timestamp,
+        timeout: Duration,
+    ) -> Result<ApplyOutcome, StorageError> {
+        let allocation_id = event_allocation_id(event)
+            .ok_or_else(|| invariant("agent event must reference an allocation"))?;
+        let mut transaction = self.pool.begin().await.map_err(StorageError::from_sqlx)?;
+        let allocation_query =
+            format!("SELECT {ALLOCATION_FIELDS_A} FROM allocations a WHERE a.id = ?");
+        let allocation_row = sqlx::query(&allocation_query)
+            .bind(allocation_id.to_string())
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(StorageError::from_sqlx)?
+            .ok_or_else(|| missing_entity("allocation", allocation_id))?;
+        let allocation = decode_allocation(&allocation_row)?;
+        if allocation.status() == AllocationStatus::Assigned
+            && assignment_expired(now, allocation.assigned_at(), timeout)
+        {
+            let job_query = format!("SELECT {JOB_FIELDS} FROM jobs WHERE id = ?");
+            let job_row = sqlx::query(&job_query)
+                .bind(allocation.job_id().to_string())
+                .fetch_optional(&mut *transaction)
+                .await
+                .map_err(StorageError::from_sqlx)?
+                .ok_or_else(|| invariant("allocation references a missing job"))?;
+            let mut job = decode_job(&job_row)?.into_job();
+            let mut allocation = allocation;
+            let mut stored_agent = load_stored_agent(&mut transaction, allocation.agent_id())
+                .await?
+                .ok_or_else(|| invariant("allocation references an unregistered agent"))?;
+            expire_assignment_in_transaction(
+                &mut transaction,
+                &mut job,
+                &mut allocation,
+                &mut stored_agent,
+                now,
+            )
+            .await?;
+            transaction
+                .commit()
+                .await
+                .map_err(StorageError::from_sqlx)?;
+            log_assignment_expired(&allocation, now);
+            return Err(conflict(
+                "allocation",
+                allocation_id,
+                "unstarted assignment expired before the agent event",
+            ));
+        }
+
+        let outcome =
+            apply_events_in_transaction(&mut transaction, std::slice::from_ref(event)).await?;
+        transaction
+            .commit()
+            .await
+            .map_err(StorageError::from_sqlx)?;
+        Ok(outcome)
+    }
+
+    pub(crate) async fn expire_assignments(
+        &self,
+        now: Timestamp,
+        timeout: Duration,
+    ) -> Result<Vec<AllocationId>, StorageError> {
+        let candidates_query = format!(
+            "SELECT {ALLOCATION_FIELDS_A} FROM allocations a \
+             WHERE a.status = 'assigned' ORDER BY a.id ASC"
+        );
+        let rows = sqlx::query(&candidates_query)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(StorageError::from_sqlx)?;
+        let candidates = rows
+            .iter()
+            .map(decode_allocation)
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter(|allocation| assignment_expired(now, allocation.assigned_at(), timeout))
+            .collect::<Vec<_>>();
+
+        let mut expired = Vec::with_capacity(candidates.len());
+        for candidate in candidates {
+            let mut transaction = self.pool.begin().await.map_err(StorageError::from_sqlx)?;
+            let allocation_query =
+                format!("SELECT {ALLOCATION_FIELDS_A} FROM allocations a WHERE a.id = ?");
+            let row = sqlx::query(&allocation_query)
+                .bind(candidate.id().to_string())
+                .fetch_optional(&mut *transaction)
+                .await
+                .map_err(StorageError::from_sqlx)?;
+            let Some(row) = row else {
+                return Err(invariant("assignment candidate disappeared during expiry"));
+            };
+            let mut allocation = decode_allocation(&row)?;
+            if allocation.status() != AllocationStatus::Assigned
+                || !assignment_expired(now, allocation.assigned_at(), timeout)
+            {
+                transaction
+                    .commit()
+                    .await
+                    .map_err(StorageError::from_sqlx)?;
+                continue;
+            }
+            let job_query = format!("SELECT {JOB_FIELDS} FROM jobs WHERE id = ?");
+            let job_row = sqlx::query(&job_query)
+                .bind(allocation.job_id().to_string())
+                .fetch_optional(&mut *transaction)
+                .await
+                .map_err(StorageError::from_sqlx)?
+                .ok_or_else(|| invariant("allocation references a missing job"))?;
+            let mut job = decode_job(&job_row)?.into_job();
+            let mut stored_agent = load_stored_agent(&mut transaction, allocation.agent_id())
+                .await?
+                .ok_or_else(|| invariant("allocation references an unregistered agent"))?;
+            expire_assignment_in_transaction(
+                &mut transaction,
+                &mut job,
+                &mut allocation,
+                &mut stored_agent,
+                now,
+            )
+            .await?;
+            transaction
+                .commit()
+                .await
+                .map_err(StorageError::from_sqlx)?;
+            log_assignment_expired(&allocation, now);
+            expired.push(allocation.id());
+        }
+        Ok(expired)
+    }
+
+    pub(crate) async fn request_stop(
+        &self,
+        job_id: JobId,
+        allocation_id: AllocationId,
+        agent_id: AgentId,
+    ) -> Result<(), StorageError> {
+        let mut transaction = self.pool.begin().await.map_err(StorageError::from_sqlx)?;
+        let job_query = format!("SELECT {JOB_FIELDS} FROM jobs WHERE id = ?");
+        let job_row = sqlx::query(&job_query)
+            .bind(job_id.to_string())
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(StorageError::from_sqlx)?
+            .ok_or_else(|| missing_job(job_id))?;
+        let job = decode_job(&job_row)?.into_job();
+        if !matches!(job.status(), JobStatus::Assigned | JobStatus::Running) {
+            return Err(conflict("job", job_id, "job is no longer active"));
+        }
+        let allocation_query =
+            format!("SELECT {ALLOCATION_FIELDS_A} FROM allocations a WHERE a.id = ?");
+        let allocation_row = sqlx::query(&allocation_query)
+            .bind(allocation_id.to_string())
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(StorageError::from_sqlx)?
+            .ok_or_else(|| missing_entity("allocation", allocation_id))?;
+        let allocation = decode_allocation(&allocation_row)?;
+        if allocation.job_id() != job_id || allocation.agent_id() != agent_id {
+            return Err(conflict(
+                "allocation",
+                allocation_id,
+                "stop target does not match allocation",
+            ));
+        }
+        let stored_agent = load_stored_agent(&mut transaction, agent_id)
+            .await?
+            .ok_or_else(|| invariant("allocation references an unregistered agent"))?;
+        validate_stop_target(&job, &allocation, &stored_agent)?;
+        sqlx::query(
+            "INSERT INTO stop_requests (allocation_id) VALUES (?) \
+             ON CONFLICT (allocation_id) DO NOTHING",
+        )
+        .bind(allocation_id.to_string())
+        .execute(&mut *transaction)
+        .await
+        .map_err(StorageError::from_sqlx)?;
+        transaction.commit().await.map_err(StorageError::from_sqlx)
+    }
+
+    pub(crate) async fn poll_stop(
+        &self,
+        agent_id: AgentId,
+        allocation_id: AllocationId,
+    ) -> Result<Option<StopCommand>, StorageError> {
+        let mut transaction = self.pool.begin().await.map_err(StorageError::from_sqlx)?;
+        let stored_agent = load_stored_agent(&mut transaction, agent_id)
+            .await?
+            .ok_or_else(|| missing_entity("agent", agent_id))?;
+        let allocation_query =
+            format!("SELECT {ALLOCATION_FIELDS_A} FROM allocations a WHERE a.id = ?");
+        let allocation_row = sqlx::query(&allocation_query)
+            .bind(allocation_id.to_string())
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(StorageError::from_sqlx)?
+            .ok_or_else(|| missing_entity("allocation", allocation_id))?;
+        let allocation = decode_allocation(&allocation_row)?;
+        if allocation.agent_id() != agent_id {
+            return Err(conflict(
+                "allocation",
+                allocation_id,
+                "allocation belongs to another agent",
+            ));
+        }
+        if is_terminal_allocation(allocation.status()) {
+            transaction
+                .commit()
+                .await
+                .map_err(StorageError::from_sqlx)?;
+            return Ok(None);
+        }
+        let job_query = format!("SELECT {JOB_FIELDS} FROM jobs WHERE id = ?");
+        let job_row = sqlx::query(&job_query)
+            .bind(allocation.job_id().to_string())
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(StorageError::from_sqlx)?
+            .ok_or_else(|| invariant("allocation references a missing job"))?;
+        let job = decode_job(&job_row)?.into_job();
+        validate_stop_target(&job, &allocation, &stored_agent)?;
+        let requested: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM stop_requests WHERE allocation_id = ?)",
+        )
+        .bind(allocation_id.to_string())
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(StorageError::from_sqlx)?;
+        transaction
+            .commit()
+            .await
+            .map_err(StorageError::from_sqlx)?;
+        Ok((requested != 0).then_some(StopCommand {
+            job_id: allocation.job_id(),
+            allocation_id,
+            agent_id,
+        }))
+    }
+
+    pub(crate) async fn sweep_liveness(
+        &self,
+        now: Timestamp,
+        timeout: Duration,
+    ) -> Result<Vec<AgentId>, StorageError> {
+        let query =
+            format!("SELECT {AGENT_FIELDS} FROM agents WHERE health = 'healthy' ORDER BY id ASC");
+        let rows = sqlx::query(&query)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(StorageError::from_sqlx)?;
+        let candidates = rows
+            .iter()
+            .map(decode_agent)
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter(|stored| heartbeat_expired(now, stored.agent.last_heartbeat_at(), timeout))
+            .map(|stored| stored.agent.id())
+            .collect::<Vec<_>>();
+
+        let mut unhealthy = Vec::with_capacity(candidates.len());
+        for agent_id in candidates {
+            let mut transaction = self.pool.begin().await.map_err(StorageError::from_sqlx)?;
+            let Some(mut stored_agent) = load_stored_agent(&mut transaction, agent_id).await?
+            else {
+                return Err(invariant("liveness candidate is no longer registered"));
+            };
+            if stored_agent.agent.health() != AgentHealth::Healthy
+                || !heartbeat_expired(now, stored_agent.agent.last_heartbeat_at(), timeout)
+            {
+                transaction
+                    .commit()
+                    .await
+                    .map_err(StorageError::from_sqlx)?;
+                continue;
+            }
+
+            let lost = if let Some(allocation_id) = stored_agent.reservation {
+                let allocation_query =
+                    format!("SELECT {ALLOCATION_FIELDS_A} FROM allocations a WHERE a.id = ?");
+                let allocation_row = sqlx::query(&allocation_query)
+                    .bind(allocation_id.to_string())
+                    .fetch_optional(&mut *transaction)
+                    .await
+                    .map_err(StorageError::from_sqlx)?
+                    .ok_or_else(|| {
+                        invariant("agent reservation references a missing allocation")
+                    })?;
+                let allocation = decode_allocation(&allocation_row)?;
+                if allocation.agent_id() != agent_id {
+                    return Err(invariant(
+                        "agent reservation references another agent's allocation",
+                    ));
+                }
+                let job_query = format!("SELECT {JOB_FIELDS} FROM jobs WHERE id = ?");
+                let job_row = sqlx::query(&job_query)
+                    .bind(allocation.job_id().to_string())
+                    .fetch_optional(&mut *transaction)
+                    .await
+                    .map_err(StorageError::from_sqlx)?
+                    .ok_or_else(|| invariant("reserved allocation references a missing job"))?;
+                let job = decode_job(&job_row)?.into_job();
+                let lost_at = now.max(job.updated_at()).max(allocation.assigned_at());
+                let mut events = Vec::with_capacity(2);
+                if job.status() == JobStatus::Pending
+                    && allocation.status() == AllocationStatus::Assigned
+                {
+                    events.push(JobEvent::Assigned {
+                        job_id: job.id(),
+                        allocation_id,
+                        agent_id,
+                        occurred_at: allocation.assigned_at(),
+                    });
+                }
+                events.push(JobEvent::Lost {
+                    job_id: job.id(),
+                    allocation_id,
+                    agent_id,
+                    occurred_at: lost_at,
+                    reason: LostReason::HeartbeatExpired,
+                });
+                let outcome = apply_events_in_transaction(&mut transaction, &events).await?;
+                if outcome != ApplyOutcome::Applied {
+                    return Err(invariant(
+                        "liveness events did not apply to an active allocation",
+                    ));
+                }
+                stored_agent.agent.set_availability(AgentAvailability::Idle);
+                stored_agent.agent.mark_unhealthy();
+                persist_agent(&mut transaction, &stored_agent.agent, None).await?;
+                Some((allocation.job_id(), allocation_id, lost_at))
+            } else {
+                if stored_agent.agent.availability() != AgentAvailability::Idle {
+                    return Err(invariant(
+                        "busy agent has no reservation during liveness sweep",
+                    ));
+                }
+                let active: i64 = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM allocations \
+                     WHERE agent_id = ? AND status IN ('assigned', 'running'))",
+                )
+                .bind(agent_id.to_string())
+                .fetch_one(&mut *transaction)
+                .await
+                .map_err(StorageError::from_sqlx)?;
+                if active != 0 {
+                    return Err(invariant(
+                        "active allocation exists without an agent reservation",
+                    ));
+                }
+                stored_agent.agent.mark_unhealthy();
+                persist_agent(&mut transaction, &stored_agent.agent, None).await?;
+                None
+            };
+
+            transaction
+                .commit()
+                .await
+                .map_err(StorageError::from_sqlx)?;
+            if let Some((job_id, allocation_id, lost_at)) = lost {
+                log_lost(
+                    job_id,
+                    allocation_id,
+                    agent_id,
+                    lost_at,
+                    "heartbeat_expired",
+                );
+            }
+            unhealthy.push(agent_id);
+        }
+        Ok(unhealthy)
+    }
+
     pub(crate) async fn get_allocation(
         &self,
         id: AllocationId,
@@ -860,6 +1250,224 @@ impl SqliteStateStore {
     fn pool(&self) -> &SqlitePool {
         &self.pool
     }
+}
+
+async fn apply_events_in_transaction(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    events: &[JobEvent],
+) -> Result<ApplyOutcome, StorageError> {
+    let Some(first_event) = events.first() else {
+        return Err(invariant("event transaction cannot be empty"));
+    };
+    let job_id = event_job_id(first_event);
+    let job_query = format!("SELECT {JOB_FIELDS} FROM jobs WHERE id = ?");
+    let job_row = sqlx::query(&job_query)
+        .bind(job_id.to_string())
+        .fetch_optional(&mut **transaction)
+        .await
+        .map_err(StorageError::from_sqlx)?
+        .ok_or_else(|| missing_job(job_id))?;
+    let mut job = decode_job(&job_row)?.into_job();
+    let old_status = job.status();
+
+    let allocation_id = match first_event {
+        JobEvent::Stopped {
+            allocation_id: None,
+            ..
+        } => {
+            let row = sqlx::query_scalar::<_, String>(
+                "SELECT id FROM allocations WHERE job_id = ? \
+                 ORDER BY attempt DESC, id ASC LIMIT 1",
+            )
+            .bind(job_id.to_string())
+            .fetch_optional(&mut **transaction)
+            .await
+            .map_err(StorageError::from_sqlx)?;
+            row.map(parse_field::<AllocationId>).transpose()?
+        }
+        _ => event_allocation_id(first_event),
+    };
+    let mut allocation = if let Some(id) = allocation_id {
+        let query = format!("SELECT {ALLOCATION_FIELDS_A} FROM allocations a WHERE a.id = ?");
+        sqlx::query(&query)
+            .bind(id.to_string())
+            .fetch_optional(&mut **transaction)
+            .await
+            .map_err(StorageError::from_sqlx)?
+            .as_ref()
+            .map(decode_allocation)
+            .transpose()?
+    } else {
+        None
+    };
+
+    let mut outcome = ApplyOutcome::Applied;
+    for event in events {
+        outcome = apply_event(&mut job, allocation.as_mut(), event)
+            .map_err(|error| StorageError::with_source(StorageErrorCode::Conflict, error))?;
+        if outcome != ApplyOutcome::Applied {
+            if events.len() == 1 {
+                return Ok(outcome);
+            }
+            return Err(invariant(
+                "all events in a multi-event transaction must apply",
+            ));
+        }
+    }
+
+    let pending_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM pending_queue WHERE job_id = ?")
+            .bind(job_id.to_string())
+            .fetch_one(&mut **transaction)
+            .await
+            .map_err(StorageError::from_sqlx)?;
+    if (old_status == JobStatus::Pending && pending_count != 1)
+        || (old_status != JobStatus::Pending && pending_count != 0)
+    {
+        return Err(invalid_pending_queue());
+    }
+
+    let mut terminal_agent = None;
+    if let Some(updated_allocation) = allocation.as_mut() {
+        let agent_id = updated_allocation.agent_id();
+        let stored_agent = load_stored_agent(transaction, agent_id)
+            .await?
+            .ok_or_else(|| invariant("event allocation references an unregistered agent"))?;
+        if stored_agent.reservation != Some(updated_allocation.id())
+            || stored_agent.agent.availability() != AgentAvailability::Busy
+        {
+            return Err(invariant(
+                "event allocation does not match the agent reservation",
+            ));
+        }
+        if is_terminal_allocation(updated_allocation.status()) {
+            let mut agent = stored_agent.agent;
+            agent.set_availability(AgentAvailability::Idle);
+            terminal_agent = Some(agent);
+        }
+    }
+
+    persist_job(transaction, &job).await?;
+    if let Some(updated_allocation) = allocation.as_ref() {
+        persist_allocation(transaction, updated_allocation).await?;
+        if updated_allocation.status() != AllocationStatus::Assigned {
+            sqlx::query("DELETE FROM assignment_queue WHERE allocation_id = ?")
+                .bind(updated_allocation.id().to_string())
+                .execute(&mut **transaction)
+                .await
+                .map_err(StorageError::from_sqlx)?;
+        }
+        if is_terminal_allocation(updated_allocation.status()) {
+            sqlx::query("DELETE FROM stop_requests WHERE allocation_id = ?")
+                .bind(updated_allocation.id().to_string())
+                .execute(&mut **transaction)
+                .await
+                .map_err(StorageError::from_sqlx)?;
+        }
+    }
+    if old_status == JobStatus::Pending {
+        let deleted = sqlx::query("DELETE FROM pending_queue WHERE job_id = ?")
+            .bind(job_id.to_string())
+            .execute(&mut **transaction)
+            .await
+            .map_err(StorageError::from_sqlx)?;
+        ensure_one_row(
+            deleted.rows_affected(),
+            "accepted pending transition did not remove exactly one queue entry",
+        )?;
+    }
+    if let Some(agent) = terminal_agent {
+        persist_agent(transaction, &agent, None).await?;
+    }
+    Ok(outcome)
+}
+
+async fn load_stored_agent(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    agent_id: AgentId,
+) -> Result<Option<StoredAgent>, StorageError> {
+    let query = format!("SELECT {AGENT_FIELDS} FROM agents WHERE id = ?");
+    let row = sqlx::query(&query)
+        .bind(agent_id.to_string())
+        .fetch_optional(&mut **transaction)
+        .await
+        .map_err(StorageError::from_sqlx)?;
+    row.as_ref().map(decode_agent).transpose()
+}
+
+fn validate_stop_target(
+    job: &Job,
+    allocation: &Allocation,
+    stored_agent: &StoredAgent,
+) -> Result<(), StorageError> {
+    let consistent = matches!(
+        (job.status(), allocation.status()),
+        (JobStatus::Assigned, AllocationStatus::Assigned)
+            | (JobStatus::Running, AllocationStatus::Running)
+    );
+    if !consistent
+        || stored_agent.reservation != Some(allocation.id())
+        || stored_agent.agent.id() != allocation.agent_id()
+        || stored_agent.agent.availability() != AgentAvailability::Busy
+    {
+        return Err(invariant(
+            "stop target does not match the active reservation",
+        ));
+    }
+    Ok(())
+}
+
+fn event_job_id(event: &JobEvent) -> JobId {
+    match event {
+        JobEvent::Submitted { job_id, .. }
+        | JobEvent::Assigned { job_id, .. }
+        | JobEvent::Started { job_id, .. }
+        | JobEvent::Finished { job_id, .. }
+        | JobEvent::Stopped { job_id, .. }
+        | JobEvent::Lost { job_id, .. } => *job_id,
+    }
+}
+
+fn event_allocation_id(event: &JobEvent) -> Option<AllocationId> {
+    match event {
+        JobEvent::Assigned { allocation_id, .. }
+        | JobEvent::Started { allocation_id, .. }
+        | JobEvent::Finished { allocation_id, .. }
+        | JobEvent::Lost { allocation_id, .. } => Some(*allocation_id),
+        JobEvent::Stopped { allocation_id, .. } => *allocation_id,
+        JobEvent::Submitted { .. } => None,
+    }
+}
+
+fn heartbeat_expired(now: Timestamp, last_heartbeat_at: Timestamp, timeout: Duration) -> bool {
+    Duration::from_millis(
+        now.as_unix_millis()
+            .saturating_sub(last_heartbeat_at.as_unix_millis()),
+    ) >= timeout
+}
+
+fn is_terminal_allocation(status: AllocationStatus) -> bool {
+    matches!(
+        status,
+        AllocationStatus::Succeeded
+            | AllocationStatus::Failed
+            | AllocationStatus::Stopped
+            | AllocationStatus::Lost
+    )
+}
+
+fn log_lost(
+    job_id: JobId,
+    allocation_id: AllocationId,
+    agent_id: AgentId,
+    lost_at: Timestamp,
+    reason: &'static str,
+) {
+    tracing::warn!(
+        event = "job_terminal",
+        %job_id, %allocation_id, %agent_id,
+        occurred_at_ms = lost_at.as_unix_millis(), result = "lost", reason
+    );
 }
 
 fn decode_optional_allocation(row: &SqliteRow) -> Result<Option<Allocation>, StorageError> {
@@ -1049,6 +1657,14 @@ async fn expire_assignment_in_transaction(
     stored_agent: &mut StoredAgent,
     occurred_at: Timestamp,
 ) -> Result<(), StorageError> {
+    if stored_agent.agent.id() != allocation.agent_id()
+        || stored_agent.reservation != Some(allocation.id())
+        || stored_agent.agent.availability() != AgentAvailability::Busy
+    {
+        return Err(invariant(
+            "expired assignment does not match the agent reservation",
+        ));
+    }
     let event = JobEvent::Lost {
         job_id: job.id(),
         allocation_id: allocation.id(),
@@ -1409,11 +2025,12 @@ impl std::error::Error for InvalidTimestamp {}
 mod tests {
     use super::{SqliteStateStore, encode_timestamp};
     use crate::domain::{
-        Agent, AgentAvailability, AgentId, Allocation, AllocationId, AllocationSnapshot,
-        AllocationStatus, Job, JobId, JobSnapshot, JobSpec, JobStatus, TerminalResult, Timestamp,
+        Agent, AgentAvailability, AgentHealth, AgentId, Allocation, AllocationId,
+        AllocationSnapshot, AllocationStatus, ApplyOutcome, Job, JobEvent, JobId, JobSnapshot,
+        JobSpec, JobStatus, ProcessResult, StopReason, TerminalResult, Timestamp,
     };
     use crate::state::storage_error::StorageErrorCode;
-    use crate::state::store::{AssignmentStartOutcome, QueuedAssignment};
+    use crate::state::store::{AssignmentStartOutcome, QueuedAssignment, StopCommand};
     use sqlx::Row;
     use std::{error::Error, num::NonZeroU32, path::PathBuf, str::FromStr, time::Duration};
     use uuid::Uuid;
@@ -2388,5 +3005,513 @@ mod tests {
             1
         );
         assert_eq!(store.list_pending_jobs().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn pending_stop_removes_queue_entry_with_the_terminal_transition() {
+        let store = SqliteStateStore::open(&database_path())
+            .await
+            .expect("database should open");
+        let job = pending_job(700);
+        store.insert_pending_job(&job).await.unwrap();
+        let event = JobEvent::Stopped {
+            job_id: job.id(),
+            allocation_id: None,
+            agent_id: None,
+            occurred_at: Timestamp::from_unix_millis(701),
+            reason: StopReason::UserRequested,
+        };
+
+        sqlx::query(
+            "CREATE TRIGGER reject_pending_queue_delete \
+             BEFORE DELETE ON pending_queue \
+             BEGIN SELECT RAISE(ABORT, 'test failure'); END",
+        )
+        .execute(store.pool())
+        .await
+        .expect("test trigger should be created");
+        assert_eq!(
+            store
+                .append_event(&event)
+                .await
+                .expect_err("queue deletion failure should roll back stop")
+                .code(),
+            StorageErrorCode::Query
+        );
+        assert_eq!(
+            store.get_job(job.id()).await.unwrap().status(),
+            JobStatus::Pending
+        );
+        assert_eq!(store.list_pending_jobs().await.unwrap(), vec![job]);
+    }
+
+    #[tokio::test]
+    async fn rejected_pending_transition_preserves_job_and_queue() {
+        let store = SqliteStateStore::open(&database_path())
+            .await
+            .expect("database should open");
+        let job = pending_job(705);
+        store.insert_pending_job(&job).await.unwrap();
+        let event = JobEvent::Started {
+            job_id: job.id(),
+            allocation_id: AllocationId::new(),
+            agent_id: AgentId::new(),
+            occurred_at: Timestamp::from_unix_millis(706),
+        };
+
+        assert_eq!(
+            store
+                .append_event(&event)
+                .await
+                .expect_err("pending job cannot start without assignment")
+                .code(),
+            StorageErrorCode::Conflict
+        );
+        assert_eq!(
+            store.get_job(job.id()).await.unwrap().status(),
+            JobStatus::Pending
+        );
+        assert_eq!(store.list_pending_jobs().await.unwrap(), vec![job]);
+    }
+
+    #[tokio::test]
+    async fn terminal_event_releases_agent_and_clears_stop_request_atomically() {
+        let store = SqliteStateStore::open(&database_path())
+            .await
+            .expect("database should open");
+        let (job, agent, allocation, _) = submit_and_assign(&store, 710, 720).await;
+        let started_at = Timestamp::from_unix_millis(730);
+        store
+            .acknowledge_start(
+                job.id(),
+                agent.id(),
+                allocation.id(),
+                started_at,
+                started_at,
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("start should be acknowledged");
+        store
+            .request_stop(job.id(), allocation.id(), agent.id())
+            .await
+            .expect("active job should accept stop request");
+        let stop = StopCommand {
+            job_id: job.id(),
+            allocation_id: allocation.id(),
+            agent_id: agent.id(),
+        };
+        assert_eq!(
+            store.poll_stop(agent.id(), allocation.id()).await.unwrap(),
+            Some(stop)
+        );
+        let finished = JobEvent::Finished {
+            job_id: job.id(),
+            allocation_id: allocation.id(),
+            agent_id: agent.id(),
+            occurred_at: Timestamp::from_unix_millis(740),
+            result: ProcessResult::Exited { exit_code: 0 },
+        };
+
+        assert_eq!(
+            store.append_event(&finished).await.unwrap(),
+            ApplyOutcome::Applied
+        );
+        assert_eq!(
+            store.get_job(job.id()).await.unwrap().status(),
+            JobStatus::Succeeded
+        );
+        assert_eq!(
+            store
+                .get_allocation(allocation.id())
+                .await
+                .unwrap()
+                .status(),
+            AllocationStatus::Succeeded
+        );
+        assert_eq!(
+            store.get_agent(agent.id()).await.unwrap().availability(),
+            AgentAvailability::Idle
+        );
+        assert_eq!(
+            store.poll_stop(agent.id(), allocation.id()).await.unwrap(),
+            None
+        );
+        let stop_request_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM stop_requests WHERE allocation_id = ?")
+                .bind(allocation.id().to_string())
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(stop_request_count, 0);
+        assert_eq!(
+            store.append_event(&finished).await.unwrap(),
+            ApplyOutcome::Duplicate
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_write_failure_rolls_back_job_allocation_release_and_stop_cleanup() {
+        let store = SqliteStateStore::open(&database_path())
+            .await
+            .expect("database should open");
+        let (job, agent, allocation, _) = submit_and_assign(&store, 750, 760).await;
+        let started_at = Timestamp::from_unix_millis(770);
+        store
+            .acknowledge_start(
+                job.id(),
+                agent.id(),
+                allocation.id(),
+                started_at,
+                started_at,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        store
+            .request_stop(job.id(), allocation.id(), agent.id())
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER reject_agent_release \
+             BEFORE UPDATE OF reservation_allocation_id ON agents \
+             WHEN NEW.reservation_allocation_id IS NULL \
+             BEGIN SELECT RAISE(ABORT, 'test failure'); END",
+        )
+        .execute(store.pool())
+        .await
+        .expect("test trigger should be created");
+        let finished = JobEvent::Finished {
+            job_id: job.id(),
+            allocation_id: allocation.id(),
+            agent_id: agent.id(),
+            occurred_at: Timestamp::from_unix_millis(780),
+            result: ProcessResult::Exited { exit_code: 1 },
+        };
+
+        assert_eq!(
+            store
+                .append_event(&finished)
+                .await
+                .expect_err("agent release failure should roll back terminal event")
+                .code(),
+            StorageErrorCode::Query
+        );
+        assert_eq!(
+            store.get_job(job.id()).await.unwrap().status(),
+            JobStatus::Running
+        );
+        assert_eq!(
+            store
+                .get_allocation(allocation.id())
+                .await
+                .unwrap()
+                .status(),
+            AllocationStatus::Running
+        );
+        assert_eq!(
+            store.get_agent(agent.id()).await.unwrap().availability(),
+            AgentAvailability::Busy
+        );
+        assert_eq!(
+            store.poll_stop(agent.id(), allocation.id()).await.unwrap(),
+            Some(StopCommand {
+                job_id: job.id(),
+                allocation_id: allocation.id(),
+                agent_id: agent.id(),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_requests_are_owned_sticky_and_rejected_after_terminal_state() {
+        let store = SqliteStateStore::open(&database_path())
+            .await
+            .expect("database should open");
+        let (job, agent, allocation, _) = submit_and_assign(&store, 790, 800).await;
+        let other_agent = test_agent("550e8400-e29b-41d4-a716-446655440012", 790);
+        store.register_agent(&other_agent).await.unwrap();
+        assert_eq!(
+            store
+                .poll_stop(other_agent.id(), allocation.id())
+                .await
+                .expect_err("other agent cannot poll this allocation")
+                .code(),
+            StorageErrorCode::Conflict
+        );
+        assert_eq!(
+            store
+                .request_stop(JobId::new(), allocation.id(), agent.id())
+                .await
+                .expect_err("stop request must reference the owning job")
+                .code(),
+            StorageErrorCode::NotFound
+        );
+        store
+            .request_stop(job.id(), allocation.id(), agent.id())
+            .await
+            .unwrap();
+        store
+            .request_stop(job.id(), allocation.id(), agent.id())
+            .await
+            .expect("repeated stop request should remain idempotent");
+        let stopped = JobEvent::Stopped {
+            job_id: job.id(),
+            allocation_id: Some(allocation.id()),
+            agent_id: Some(agent.id()),
+            occurred_at: Timestamp::from_unix_millis(810),
+            reason: StopReason::UserRequested,
+        };
+        assert_eq!(
+            store.append_event(&stopped).await.unwrap(),
+            ApplyOutcome::Applied
+        );
+        assert_eq!(
+            store
+                .request_stop(job.id(), allocation.id(), agent.id())
+                .await
+                .expect_err("terminal job cannot accept a new stop request")
+                .code(),
+            StorageErrorCode::Conflict
+        );
+        assert_eq!(
+            store.poll_stop(agent.id(), allocation.id()).await.unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn global_assignment_expiry_releases_reservation_and_stop_delivery() {
+        let store = SqliteStateStore::open(&database_path())
+            .await
+            .expect("database should open");
+        let (job, agent, allocation, _) = submit_and_assign(&store, 820, 830).await;
+        store
+            .request_stop(job.id(), allocation.id(), agent.id())
+            .await
+            .expect("assigned job should accept stop request");
+
+        let expired = store
+            .expire_assignments(Timestamp::from_unix_millis(930), Duration::from_millis(100))
+            .await
+            .unwrap();
+        assert_eq!(expired, vec![allocation.id()]);
+        assert_eq!(
+            store.get_job(job.id()).await.unwrap().status(),
+            JobStatus::Lost
+        );
+        assert_eq!(
+            store
+                .get_allocation(allocation.id())
+                .await
+                .unwrap()
+                .status(),
+            AllocationStatus::Lost
+        );
+        assert_eq!(
+            store.get_agent(agent.id()).await.unwrap().availability(),
+            AgentAvailability::Idle
+        );
+        assert!(
+            store
+                .list_queued_assignments(agent.id())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store.poll_stop(agent.id(), allocation.id()).await.unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_unstarted_agent_report_commits_lost_then_returns_conflict() {
+        let store = SqliteStateStore::open(&database_path())
+            .await
+            .expect("database should open");
+        let (job, agent, allocation, _) = submit_and_assign(&store, 940, 950).await;
+        let event = JobEvent::Finished {
+            job_id: job.id(),
+            allocation_id: allocation.id(),
+            agent_id: agent.id(),
+            occurred_at: Timestamp::from_unix_millis(1_051),
+            result: ProcessResult::Exited { exit_code: 0 },
+        };
+
+        assert_eq!(
+            store
+                .append_agent_event(
+                    &event,
+                    Timestamp::from_unix_millis(1_050),
+                    Duration::from_millis(100),
+                )
+                .await
+                .expect_err("late agent event should be rejected after expiry")
+                .code(),
+            StorageErrorCode::Conflict
+        );
+        assert_eq!(
+            store.get_job(job.id()).await.unwrap().status(),
+            JobStatus::Lost
+        );
+        assert_eq!(
+            store.get_agent(agent.id()).await.unwrap().availability(),
+            AgentAvailability::Idle
+        );
+    }
+
+    #[tokio::test]
+    async fn liveness_sweep_marks_idle_agent_unhealthy_and_loses_reserved_job() {
+        let store = SqliteStateStore::open(&database_path())
+            .await
+            .expect("database should open");
+        let (job, agent, allocation, _) = submit_and_assign(&store, 1_100, 1_100).await;
+        let idle_agent = test_agent("550e8400-e29b-41d4-a716-446655440012", 1_100);
+        store.register_agent(&idle_agent).await.unwrap();
+
+        assert_eq!(
+            store
+                .sweep_liveness(
+                    Timestamp::from_unix_millis(1_200),
+                    Duration::from_millis(100)
+                )
+                .await
+                .unwrap(),
+            vec![agent.id(), idle_agent.id()]
+        );
+        assert_eq!(
+            store.get_job(job.id()).await.unwrap().status(),
+            JobStatus::Lost
+        );
+        assert_eq!(
+            store
+                .get_allocation(allocation.id())
+                .await
+                .unwrap()
+                .status(),
+            AllocationStatus::Lost
+        );
+        for unhealthy_id in [agent.id(), idle_agent.id()] {
+            let stored = store.get_agent(unhealthy_id).await.unwrap();
+            assert_eq!(stored.health(), AgentHealth::Unhealthy);
+            assert_eq!(stored.availability(), AgentAvailability::Idle);
+        }
+        assert!(store.list_pending_jobs().await.unwrap().is_empty());
+        assert!(
+            store
+                .list_queued_assignments(agent.id())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn liveness_agent_write_failure_rolls_back_lost_transition_and_release() {
+        let store = SqliteStateStore::open(&database_path())
+            .await
+            .expect("database should open");
+        let (job, agent, allocation, queued) = submit_and_assign(&store, 1_300, 1_300).await;
+        sqlx::query(
+            "CREATE TRIGGER reject_unhealthy_agent \
+             BEFORE UPDATE OF health ON agents \
+             WHEN NEW.health = 'unhealthy' \
+             BEGIN SELECT RAISE(ABORT, 'test failure'); END",
+        )
+        .execute(store.pool())
+        .await
+        .expect("test trigger should be created");
+
+        assert_eq!(
+            store
+                .sweep_liveness(
+                    Timestamp::from_unix_millis(1_400),
+                    Duration::from_millis(100)
+                )
+                .await
+                .expect_err("agent health write failure should abort sweep transaction")
+                .code(),
+            StorageErrorCode::Query
+        );
+        assert_eq!(
+            store.get_job(job.id()).await.unwrap().status(),
+            JobStatus::Assigned
+        );
+        assert_eq!(
+            store
+                .get_allocation(allocation.id())
+                .await
+                .unwrap()
+                .status(),
+            AllocationStatus::Assigned
+        );
+        let stored_agent = store.get_agent(agent.id()).await.unwrap();
+        assert_eq!(stored_agent.health(), AgentHealth::Healthy);
+        assert_eq!(stored_agent.availability(), AgentAvailability::Busy);
+        assert_eq!(
+            store.list_queued_assignments(agent.id()).await.unwrap(),
+            vec![queued]
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_stop_and_finish_leave_terminal_state_without_sticky_request() {
+        let store = SqliteStateStore::open(&database_path())
+            .await
+            .expect("database should open");
+        let (job, agent, allocation, _) = submit_and_assign(&store, 1_500, 1_510).await;
+        let started_at = Timestamp::from_unix_millis(1_520);
+        store
+            .acknowledge_start(
+                job.id(),
+                agent.id(),
+                allocation.id(),
+                started_at,
+                started_at,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        let finished = JobEvent::Finished {
+            job_id: job.id(),
+            allocation_id: allocation.id(),
+            agent_id: agent.id(),
+            occurred_at: Timestamp::from_unix_millis(1_530),
+            result: ProcessResult::Exited { exit_code: 0 },
+        };
+
+        let (stop_result, finish_result) = tokio::join!(
+            store.request_stop(job.id(), allocation.id(), agent.id()),
+            store.append_event(&finished),
+        );
+        assert!(
+            stop_result.is_ok()
+                || stop_result
+                    .as_ref()
+                    .expect_err("stop request can race with terminal completion")
+                    .code()
+                    == StorageErrorCode::Conflict
+        );
+        assert_eq!(finish_result.unwrap(), ApplyOutcome::Applied);
+        assert_eq!(
+            store.get_job(job.id()).await.unwrap().status(),
+            JobStatus::Succeeded
+        );
+        assert_eq!(
+            store.get_agent(agent.id()).await.unwrap().availability(),
+            AgentAvailability::Idle
+        );
+        assert_eq!(
+            store.poll_stop(agent.id(), allocation.id()).await.unwrap(),
+            None
+        );
+        let stop_request_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM stop_requests WHERE allocation_id = ?")
+                .bind(allocation.id().to_string())
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(stop_request_count, 0);
     }
 }
