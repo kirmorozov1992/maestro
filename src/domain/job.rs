@@ -14,6 +14,16 @@ pub struct Job {
     terminal_allocation: Option<(AllocationId, AgentId)>,
 }
 
+pub(crate) struct JobLifecycleState {
+    pub(crate) status: JobStatus,
+    pub(crate) submitted_at: Timestamp,
+    pub(crate) updated_at: Timestamp,
+    pub(crate) started_at: Option<Timestamp>,
+    pub(crate) finished_at: Option<Timestamp>,
+    pub(crate) terminal_result: Option<TerminalResult>,
+    pub(crate) terminal_allocation: Option<(AllocationId, AgentId)>,
+}
+
 impl Job {
     pub fn new(id: JobId, spec: JobSpec, submitted_at: Timestamp) -> Self {
         Self {
@@ -26,6 +36,20 @@ impl Job {
             finished_at: None,
             terminal_result: None,
             terminal_allocation: None,
+        }
+    }
+
+    pub(crate) fn from_persisted(id: JobId, spec: JobSpec, lifecycle: JobLifecycleState) -> Self {
+        Self {
+            id,
+            spec,
+            status: lifecycle.status,
+            submitted_at: lifecycle.submitted_at,
+            updated_at: lifecycle.updated_at,
+            started_at: lifecycle.started_at,
+            finished_at: lifecycle.finished_at,
+            terminal_result: lifecycle.terminal_result,
+            terminal_allocation: lifecycle.terminal_allocation,
         }
     }
 

@@ -1,5 +1,5 @@
 use crate::domain::{AgentId, AllocationId, JobId, Timestamp};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::num::NonZeroU32;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -12,6 +12,14 @@ pub struct Allocation {
     assigned_at: Timestamp,
     started_at: Option<Timestamp>,
     finished_at: Option<Timestamp>,
+}
+
+pub(crate) struct AllocationLifecycleState {
+    pub(crate) status: AllocationStatus,
+    pub(crate) attempt: NonZeroU32,
+    pub(crate) assigned_at: Timestamp,
+    pub(crate) started_at: Option<Timestamp>,
+    pub(crate) finished_at: Option<Timestamp>,
 }
 
 impl Allocation {
@@ -31,6 +39,24 @@ impl Allocation {
             assigned_at,
             started_at: None,
             finished_at: None,
+        }
+    }
+
+    pub(crate) fn from_persisted(
+        id: AllocationId,
+        job_id: JobId,
+        agent_id: AgentId,
+        lifecycle: AllocationLifecycleState,
+    ) -> Self {
+        Self {
+            id,
+            job_id,
+            agent_id,
+            status: lifecycle.status,
+            attempt: lifecycle.attempt,
+            assigned_at: lifecycle.assigned_at,
+            started_at: lifecycle.started_at,
+            finished_at: lifecycle.finished_at,
         }
     }
 
@@ -78,7 +104,7 @@ impl Allocation {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AllocationStatus {
     Assigned,

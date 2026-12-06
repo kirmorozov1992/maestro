@@ -8,6 +8,8 @@ pub(crate) enum StorageErrorCode {
     Query,
     UniqueConstraint,
     ForeignKeyConstraint,
+    NotFound,
+    InvariantViolation,
     InvalidData,
 }
 
@@ -19,6 +21,8 @@ impl StorageErrorCode {
             Self::Query => "query",
             Self::UniqueConstraint => "unique_constraint",
             Self::ForeignKeyConstraint => "foreign_key_constraint",
+            Self::NotFound => "not_found",
+            Self::InvariantViolation => "invariant_violation",
             Self::InvalidData => "invalid_data",
         }
     }

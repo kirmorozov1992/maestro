@@ -11,10 +11,12 @@ mod state_machine;
 mod timestamp;
 
 pub use agent::{Agent, AgentAvailability, AgentHealth};
+pub(crate) use allocation::AllocationLifecycleState;
 pub use allocation::{Allocation, AllocationStatus};
 pub use dto::{AgentSnapshot, AllocationSnapshot, JobSnapshot};
 pub use event::{JobEvent, LostReason, ProcessResult, StopReason};
 pub use id::{AgentId, AllocationId, JobId};
+pub(crate) use job::JobLifecycleState;
 pub use job::{Job, JobStatus, TerminalResult};
 pub(crate) use job_spec::deserialize_environment;
 pub use job_spec::{
