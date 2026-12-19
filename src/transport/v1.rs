@@ -365,8 +365,8 @@ pub(crate) struct StopCommandResponse {
     pub(crate) allocation_id: AllocationId,
     pub(crate) agent_id: AgentId,
 }
-impl From<crate::state::store::StopCommand> for StopCommandResponse {
-    fn from(command: crate::state::store::StopCommand) -> Self {
+impl From<crate::state::StopCommand> for StopCommandResponse {
+    fn from(command: crate::state::StopCommand) -> Self {
         Self {
             job_id: command.job_id,
             allocation_id: command.allocation_id,

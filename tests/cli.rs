@@ -491,9 +491,11 @@ fn server_rejects_invalid_scheduler_timeout_environment_values_safely() {
 
 #[test]
 fn server_cli_values_override_invalid_environment_values() {
+    let db = unique_temp_path();
     let mut command = Command::new(env!("CARGO_BIN_EXE_maestro"));
     command
         .env_clear()
+        .env("MAESTRO_STATE_DB", &db)
         .env("MAESTRO_BIND_ADDR", "not-a-socket")
         .env("MAESTRO_ASSIGNMENT_TIMEOUT_SECS", "not-a-duration")
         .env("MAESTRO_SCHEDULER_INTERVAL_SECS", "not-a-duration")
@@ -538,6 +540,7 @@ fn server_cli_values_override_invalid_environment_values() {
         );
     }
 
+    std::fs::remove_file(db).unwrap();
     assert!(stayed_running);
 }
 
@@ -1273,4 +1276,67 @@ fn rejects_a_file_as_agent_working_directory_without_echoing_its_path() {
     assert!(stderr.contains("agent working directory must be a directory"));
     assert!(!stderr.contains(&path));
     std::fs::remove_file(file_path).expect("test file should be removable");
+}
+
+#[test]
+fn server_database_failure_is_redacted_before_bind() {
+    let missing = unique_temp_path().join("private-db-path.db");
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let output = run_cli(&[
+        "server",
+        "--bind-addr",
+        &occupied.local_addr().unwrap().to_string(),
+        "--state-db",
+        missing.to_str().unwrap(),
+    ]);
+    assert!(!output.status.success());
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(log.contains("SQLite storage operation failed"));
+    assert!(!log.contains("private-db-path"));
+    assert!(!log.contains("server_started"));
+}
+
+#[tokio::test]
+async fn incompatible_schema_stops_startup_before_bind_without_exposing_details() {
+    use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
+
+    let path = std::env::temp_dir().join(format!("maestro-migration-{}.db", uuid::Uuid::new_v4()));
+    let options = SqliteConnectOptions::new()
+        .filename(&path)
+        .create_if_missing(true);
+    let mut db = SqliteConnection::connect_with(&options).await.unwrap();
+    // A pre-existing jobs table conflicts with the initial migration.
+    sqlx::query("CREATE TABLE jobs (sentinel INTEGER NOT NULL)")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO jobs VALUES (42)")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    db.close().await.unwrap();
+
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let output = run_cli(&[
+        "server",
+        "--bind-addr",
+        &occupied.local_addr().unwrap().to_string(),
+        "--state-db",
+        path.to_str().unwrap(),
+    ]);
+    assert!(!output.status.success());
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(log.contains("SQLite storage operation failed (migration)"));
+    assert!(!log.contains(path.file_name().unwrap().to_str().unwrap()));
+    assert!(!log.contains("already exists"));
+    assert!(!log.contains("server_started"));
+
+    let mut db = SqliteConnection::connect_with(&options).await.unwrap();
+    let values: Vec<i64> = sqlx::query_scalar("SELECT sentinel FROM jobs")
+        .fetch_all(&mut db)
+        .await
+        .unwrap();
+    assert_eq!(values, [42]);
+    db.close().await.unwrap();
+    std::fs::remove_file(path).unwrap();
 }

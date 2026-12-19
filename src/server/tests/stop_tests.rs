@@ -3,14 +3,15 @@ use crate::{config::AgentConfig, worker::client::AgentHttpClient};
 
 #[tokio::test]
 async fn stop_route_delivers_sticky_target_and_handles_statuses_and_ownership() {
-    let (store, job, agent, allocation) = agent_assignment_store();
+    let (store, job, agent, allocation) = agent_assignment_store().await;
     let foreign = AgentId::new();
     store
-        .register_agent(Agent::new(
+        .register_agent(&Agent::new(
             foreign,
             "other".into(),
             Timestamp::from_unix_millis(1000),
         ))
+        .await
         .unwrap();
     let (address, stop, server) =
         start_test_router_with_timeout(store, Duration::from_millis(u64::MAX)).await;
@@ -60,7 +61,7 @@ async fn stop_route_delivers_sticky_target_and_handles_statuses_and_ownership() 
 
 #[tokio::test]
 async fn completed_allocation_does_not_deliver_old_stop() {
-    let (store, job, agent, allocation) = agent_assignment_store();
+    let (store, job, agent, allocation) = agent_assignment_store().await;
     store
         .append_event(&crate::domain::JobEvent::Started {
             job_id: job,
@@ -68,6 +69,7 @@ async fn completed_allocation_does_not_deliver_old_stop() {
             allocation_id: allocation,
             occurred_at: Timestamp::from_unix_millis(2000),
         })
+        .await
         .unwrap();
     let (address, stop, server) =
         start_test_router_with_timeout(store.clone(), Duration::from_secs(10)).await;
@@ -92,7 +94,10 @@ async fn completed_allocation_does_not_deliver_old_stop() {
     assert_eq!(response_status(&response), 200);
     assert_eq!(response_json(&response)["outcome"], "applied");
     assert_eq!(client.poll_stop(agent, allocation).await.unwrap(), None);
-    assert_eq!(store.get_job(job).unwrap().status(), JobStatus::Succeeded);
+    assert_eq!(
+        store.get_job(job).await.unwrap().status(),
+        JobStatus::Succeeded
+    );
     let late_stop = http_request(address, "POST", &format!("/v1/jobs/{job}/stop"), "").await;
     assert_eq!(response_status(&late_stop), 409);
     stop.send(()).unwrap();
@@ -105,7 +110,7 @@ async fn completed_allocation_does_not_deliver_old_stop() {
 
 #[tokio::test]
 async fn concurrent_http_stop_and_completion_keep_the_recorded_result() {
-    let (store, job, agent, allocation) = agent_assignment_store();
+    let (store, job, agent, allocation) = agent_assignment_store().await;
     let (address, stop, server) =
         start_test_router_with_timeout(store.clone(), Duration::from_millis(u64::MAX)).await;
     let event_path = format!("/v1/allocations/{allocation}/events");
@@ -135,8 +140,8 @@ async fn concurrent_http_stop_and_completion_keep_the_recorded_result() {
     assert_eq!(response_status(&finished_response), 200);
     assert_eq!(response_json(&finished_response)["outcome"], "applied");
 
-    let job_after = store.get_job(job).unwrap();
-    let allocation_after = store.get_allocation(allocation).unwrap();
+    let job_after = store.get_job(job).await.unwrap();
+    let allocation_after = store.get_allocation(allocation).await.unwrap();
     assert_eq!(job_after.status(), JobStatus::Succeeded);
     assert_eq!(
         job_after.terminal_result(),
@@ -146,8 +151,8 @@ async fn concurrent_http_stop_and_completion_keep_the_recorded_result() {
         allocation_after.status(),
         crate::domain::AllocationStatus::Succeeded
     );
-    assert_eq!(store.poll_stop(agent, allocation).unwrap(), None);
-    let agent_after = store.get_agent(agent).unwrap();
+    assert_eq!(store.poll_stop(agent, allocation).await.unwrap(), None);
+    let agent_after = store.get_agent(agent).await.unwrap();
     assert_eq!(
         agent_after.availability(),
         crate::domain::AgentAvailability::Idle
@@ -159,10 +164,13 @@ async fn concurrent_http_stop_and_completion_keep_the_recorded_result() {
     let duplicate = http_request(address, "POST", &event_path, &finished).await;
     assert_eq!(response_status(&duplicate), 200);
     assert_eq!(response_json(&duplicate)["outcome"], "duplicate");
-    assert_eq!(store.get_job(job).unwrap(), job_after);
-    assert_eq!(store.get_allocation(allocation).unwrap(), allocation_after);
-    assert_eq!(store.get_agent(agent).unwrap(), agent_after);
-    assert_eq!(store.poll_stop(agent, allocation).unwrap(), None);
+    assert_eq!(store.get_job(job).await.unwrap(), job_after);
+    assert_eq!(
+        store.get_allocation(allocation).await.unwrap(),
+        allocation_after
+    );
+    assert_eq!(store.get_agent(agent).await.unwrap(), agent_after);
+    assert_eq!(store.poll_stop(agent, allocation).await.unwrap(), None);
 
     stop.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(3), server)
@@ -193,7 +201,7 @@ pub(super) async fn submit_wait(
 }
 pub(super) async fn await_status(store: &StateStore, id: JobId, status: JobStatus) {
     tokio::time::timeout(Duration::from_secs(5), async {
-        while store.get_job(id).unwrap().status() != status {
+        while store.get_job(id).await.unwrap().status() != status {
             tokio::task::yield_now().await;
         }
     })
@@ -202,7 +210,7 @@ pub(super) async fn await_status(store: &StateStore, id: JobId, status: JobStatu
 }
 #[tokio::test]
 async fn stops_only_requested_job_while_other_child_finishes_normally_and_agent_is_reusable() {
-    let store = StateStore::default();
+    let store = server_store().await;
     let (address, server_stop, server) =
         start_test_router_with_timeout(store.clone(), Duration::from_secs(10)).await;
     let root = std::env::temp_dir().join(format!("maestro-m68-{}", JobId::new()));
@@ -228,7 +236,7 @@ async fn stops_only_requested_job_while_other_child_finishes_normally_and_agent_
     }
     let scenario = async {
         tokio::time::timeout(Duration::from_secs(5), async {
-            while store.list_agents().unwrap().len() != 2 {
+            while store.list_agents().await.unwrap().len() != 2 {
                 tokio::task::yield_now().await;
             }
         })
@@ -243,6 +251,7 @@ async fn stops_only_requested_job_while_other_child_finishes_normally_and_agent_
                     super::super::current_timestamp().unwrap(),
                     Duration::from_secs(10),
                 )
+                .await
                 .unwrap();
         }
         await_status(&store, first, JobStatus::Running).await;
@@ -254,7 +263,7 @@ async fn stops_only_requested_job_while_other_child_finishes_normally_and_agent_
         })
         .await
         .unwrap();
-        let before = store.list_agents().unwrap();
+        let before = store.list_agents().await.unwrap();
         assert_eq!(
             response_status(
                 &http_request(address, "POST", &format!("/v1/jobs/{first}/stop"), "").await
@@ -262,14 +271,18 @@ async fn stops_only_requested_job_while_other_child_finishes_normally_and_agent_
             202
         );
         await_status(&store, first, JobStatus::Stopped).await;
-        assert_eq!(store.get_job(second).unwrap().status(), JobStatus::Running);
+        assert_eq!(
+            store.get_job(second).await.unwrap().status(),
+            JobStatus::Running
+        );
         // A still-live second child must observe release and exit 0. A stray
         // kill would produce failure, so this checks actual process isolation.
         std::fs::write(root.join("second/release"), "release").unwrap();
         await_status(&store, second, JobStatus::Succeeded).await;
         for old in before {
             assert!(
-                store.get_agent(old.id()).unwrap().last_heartbeat_at() >= old.last_heartbeat_at()
+                store.get_agent(old.id()).await.unwrap().last_heartbeat_at()
+                    >= old.last_heartbeat_at()
             );
         }
         let third = submit_wait(address, &root, "exit").await;
@@ -278,6 +291,7 @@ async fn stops_only_requested_job_while_other_child_finishes_normally_and_agent_
                 super::super::current_timestamp().unwrap(),
                 Duration::from_secs(10),
             )
+            .await
             .unwrap();
         await_status(&store, third, JobStatus::Succeeded).await;
     };

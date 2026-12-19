@@ -53,6 +53,11 @@ struct ServerOptions {
         help = config::HELP_SCHEDULER_INTERVAL
     )]
     scheduler_interval_secs: Option<u64>,
+    #[arg(
+        long,
+        help = "SQLite database path (env: MAESTRO_STATE_DB; default: maestro.db)"
+    )]
+    state_db: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -171,6 +176,7 @@ fn launch(command: Command, environment: &config::Environment) -> Result<(), Lau
                 options.liveness_timeout_secs,
                 options.assignment_timeout_secs,
                 options.scheduler_interval_secs,
+                options.state_db,
                 environment,
             )?)?;
         }

@@ -1,10 +1,11 @@
+use super::error::StateStoreError;
 use super::storage_error::{StorageError, StorageErrorCode};
 use crate::domain::{
     Agent, AgentAvailability, AgentHealth, AgentId, Allocation, AllocationId,
     AllocationLifecycleState, AllocationStatus, ApplyOutcome, Job, JobEvent, JobId,
     JobLifecycleState, JobSpec, JobStatus, LostReason, TerminalResult, Timestamp, apply_event,
 };
-use crate::state::store::{AssignmentStartOutcome, QueuedAssignment, StopCommand};
+use crate::state::{AssignmentStartOutcome, QueuedAssignment, StopCommand};
 use serde::{Serialize, de::DeserializeOwned};
 use sqlx::{
     Row, SqlitePool,
@@ -19,14 +20,23 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 const JOB_FIELDS: &str = "id, spec_version, spec_json, status, submitted_at_ms, updated_at_ms, started_at_ms, finished_at_ms, terminal_result_json, terminal_allocation_id, terminal_agent_id";
 const JOB_FIELDS_J: &str = "j.id AS id, j.spec_version AS spec_version, j.spec_json AS spec_json, j.status AS status, j.submitted_at_ms AS submitted_at_ms, j.updated_at_ms AS updated_at_ms, j.started_at_ms AS started_at_ms, j.finished_at_ms AS finished_at_ms, j.terminal_result_json AS terminal_result_json, j.terminal_allocation_id AS terminal_allocation_id, j.terminal_agent_id AS terminal_agent_id";
 const ALLOCATION_FIELDS_A: &str = "a.id AS allocation_id, a.job_id AS allocation_job_id, a.agent_id AS allocation_agent_id, a.status AS allocation_status, a.attempt AS allocation_attempt, a.assigned_at_ms AS allocation_assigned_at_ms, a.started_at_ms AS allocation_started_at_ms, a.finished_at_ms AS allocation_finished_at_ms";
-const AGENT_FIELDS: &str =
-    "id, address, last_heartbeat_at_ms, health, availability, reservation_allocation_id";
-const AGENT_FIELDS_A: &str = "a.id AS id, a.address AS address, a.last_heartbeat_at_ms AS last_heartbeat_at_ms, a.health AS health, a.availability AS availability, a.reservation_allocation_id AS reservation_allocation_id";
+const AGENT_FIELDS: &str = "id, address, last_heartbeat_at_ms, health, availability, reservation_allocation_id, recovery_deadline_ms";
 
-/// Async SQLite storage foundation. Application and scheduler wiring is kept
-/// for the later M10 steps so their state transitions can move atomically.
+#[derive(Clone)]
 pub(crate) struct SqliteStateStore {
     pool: SqlitePool,
+    #[cfg(test)]
+    fixture_file: Option<std::sync::Arc<FixtureFile>>,
+}
+
+#[cfg(test)]
+struct FixtureFile(std::path::PathBuf);
+
+#[cfg(test)]
+impl Drop for FixtureFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 #[derive(Debug)]
@@ -43,8 +53,21 @@ struct StoredJob {
 }
 
 struct StoredAgent {
+    recovery_deadline: Option<Timestamp>,
     agent: Agent,
     reservation: Option<AllocationId>,
+}
+
+impl StoredAgent {
+    fn liveness_expired(&self, now: Timestamp, timeout: Duration) -> bool {
+        match self.recovery_deadline {
+            Some(deadline) => now >= deadline,
+            None => {
+                self.agent.health() == AgentHealth::Healthy
+                    && heartbeat_expired(now, self.agent.last_heartbeat_at(), timeout)
+            }
+        }
+    }
 }
 
 impl StoredJob {
@@ -66,6 +89,19 @@ impl StoredJob {
 }
 
 impl SqliteStateStore {
+    #[cfg(test)]
+    pub(crate) async fn file_fixture() -> Self {
+        let path = std::env::temp_dir().join(format!("maestro-http-{}.db", JobId::new()));
+        let mut store = Self::open(&path).await.unwrap();
+        store.fixture_file = Some(std::sync::Arc::new(FixtureFile(path)));
+        store
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn fixture() -> Self {
+        Self::open(Path::new(":memory:")).await.unwrap()
+    }
+
     pub(crate) async fn open(path: &Path) -> Result<Self, StorageError> {
         let options = SqliteConnectOptions::new()
             .filename(path)
@@ -87,7 +123,11 @@ impl SqliteStateStore {
             ));
         }
 
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            #[cfg(test)]
+            fixture_file: None,
+        })
     }
 
     pub(crate) async fn close(&self) {
@@ -140,6 +180,7 @@ impl SqliteStateStore {
         decode_job(&row).map(StoredJob::into_job)
     }
 
+    #[cfg(test)]
     pub(crate) async fn list_jobs(&self) -> Result<Vec<Job>, StorageError> {
         let query = format!("SELECT {JOB_FIELDS} FROM jobs ORDER BY submitted_at_ms ASC, id ASC");
         let rows = sqlx::query(&query)
@@ -287,6 +328,31 @@ impl SqliteStateStore {
         transaction.commit().await.map_err(StorageError::from_sqlx)
     }
 
+    /// A deadline distinguishes recovering agents from permanently unhealthy ones.
+    /// Do not renew it if the server restarts again before reconciliation.
+    pub(crate) async fn begin_recovery(
+        &self,
+        now: Timestamp,
+        timeout: Duration,
+    ) -> Result<(), StorageError> {
+        let millis = u64::try_from(timeout.as_millis())
+            .map_err(|_| invariant("recovery timeout exceeds timestamp range"))?;
+        let deadline = now
+            .as_unix_millis()
+            .checked_add(millis)
+            .ok_or_else(|| invariant("recovery deadline exceeds timestamp range"))?;
+        let mut transaction = self.pool.begin().await.map_err(StorageError::from_sqlx)?;
+        sqlx::query(
+            "UPDATE agents SET health = 'unhealthy', recovery_deadline_ms = ? \
+                     WHERE health = 'healthy' AND recovery_deadline_ms IS NULL",
+        )
+        .bind(encode_timestamp(Timestamp::from_unix_millis(deadline)))
+        .execute(&mut *transaction)
+        .await
+        .map_err(StorageError::from_sqlx)?;
+        transaction.commit().await.map_err(StorageError::from_sqlx)
+    }
+
     pub(crate) async fn list_agents(&self) -> Result<Vec<Agent>, StorageError> {
         let query = format!("SELECT {AGENT_FIELDS} FROM agents ORDER BY id ASC");
         let rows = sqlx::query(&query)
@@ -335,7 +401,16 @@ impl SqliteStateStore {
                 ),
             ));
         }
-        let result = sqlx::query("UPDATE agents SET last_heartbeat_at_ms = ? WHERE id = ?")
+        // A late heartbeat leaves the marker for the sweep to release any reservation.
+        let update = if stored
+            .recovery_deadline
+            .is_some_and(|deadline| timestamp < deadline)
+        {
+            "UPDATE agents SET last_heartbeat_at_ms = ?, health = 'healthy', recovery_deadline_ms = NULL WHERE id = ?"
+        } else {
+            "UPDATE agents SET last_heartbeat_at_ms = ? WHERE id = ?"
+        };
+        let result = sqlx::query(update)
             .bind(encode_timestamp(timestamp))
             .bind(id.to_string())
             .execute(&mut *transaction)
@@ -510,6 +585,7 @@ impl SqliteStateStore {
         Ok(QueuedAssignment::new(job_id, agent_id, allocation_id))
     }
 
+    #[cfg(test)]
     pub(crate) async fn list_queued_assignments(
         &self,
         agent_id: AgentId,
@@ -1074,8 +1150,9 @@ impl SqliteStateStore {
         now: Timestamp,
         timeout: Duration,
     ) -> Result<Vec<AgentId>, StorageError> {
-        let query =
-            format!("SELECT {AGENT_FIELDS} FROM agents WHERE health = 'healthy' ORDER BY id ASC");
+        let query = format!(
+            "SELECT {AGENT_FIELDS} FROM agents WHERE health = 'healthy' OR recovery_deadline_ms IS NOT NULL ORDER BY id ASC"
+        );
         let rows = sqlx::query(&query)
             .fetch_all(&self.pool)
             .await
@@ -1085,7 +1162,7 @@ impl SqliteStateStore {
             .map(decode_agent)
             .collect::<Result<Vec<_>, _>>()?
             .into_iter()
-            .filter(|stored| heartbeat_expired(now, stored.agent.last_heartbeat_at(), timeout))
+            .filter(|stored| stored.liveness_expired(now, timeout))
             .map(|stored| stored.agent.id())
             .collect::<Vec<_>>();
 
@@ -1096,9 +1173,7 @@ impl SqliteStateStore {
             else {
                 return Err(invariant("liveness candidate is no longer registered"));
             };
-            if stored_agent.agent.health() != AgentHealth::Healthy
-                || !heartbeat_expired(now, stored_agent.agent.last_heartbeat_at(), timeout)
-            {
+            if !stored_agent.liveness_expired(now, timeout) {
                 transaction
                     .commit()
                     .await
@@ -1184,6 +1259,13 @@ impl SqliteStateStore {
                 None
             };
 
+            if stored_agent.recovery_deadline.is_some() {
+                sqlx::query("UPDATE agents SET recovery_deadline_ms = NULL WHERE id = ?")
+                    .bind(agent_id.to_string())
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(StorageError::from_sqlx)?;
+            }
             transaction
                 .commit()
                 .await
@@ -1202,6 +1284,7 @@ impl SqliteStateStore {
         Ok(unhealthy)
     }
 
+    #[cfg(test)]
     pub(crate) async fn get_allocation(
         &self,
         id: AllocationId,
@@ -1567,6 +1650,10 @@ fn decode_agent(row: &SqliteRow) -> Result<StoredAgent, StorageError> {
         return Err(invalid_agent_reservation());
     }
     Ok(StoredAgent {
+        recovery_deadline: decode_optional_timestamp(
+            row.try_get("recovery_deadline_ms")
+                .map_err(StorageError::from_sqlx)?,
+        )?,
         agent: Agent::from_persisted(id, address, last_heartbeat_at, health, availability),
         reservation,
     })
@@ -1882,51 +1969,39 @@ impl std::fmt::Display for InvalidTerminalContext {
 impl std::error::Error for InvalidTerminalContext {}
 
 fn missing_job(id: JobId) -> StorageError {
-    StorageError::with_source(StorageErrorCode::NotFound, MissingJob(id.to_string()))
+    StorageError::with_source(
+        StorageErrorCode::NotFound,
+        StateStoreError::not_found("job", id),
+    )
 }
 
 fn missing_entity(resource: &'static str, id: impl ToString) -> StorageError {
     StorageError::with_source(
         StorageErrorCode::NotFound,
-        StorageOperationFailure(format!("{resource} `{}` not found", id.to_string())),
+        StateStoreError::not_found(resource, id),
     )
 }
 
 fn already_exists(resource: &'static str, id: impl ToString) -> StorageError {
     StorageError::with_source(
         StorageErrorCode::AlreadyExists,
-        StorageOperationFailure(format!("{resource} `{}` already exists", id.to_string())),
+        StateStoreError::already_exists(resource, id),
     )
 }
 
 fn conflict(resource: &'static str, id: impl ToString, reason: impl Into<String>) -> StorageError {
     StorageError::with_source(
         StorageErrorCode::Conflict,
-        StorageOperationFailure(format!(
-            "{resource} `{}` conflict: {}",
-            id.to_string(),
-            reason.into()
-        )),
+        StateStoreError::conflict(resource, id, reason),
     )
 }
 
 fn invariant(message: &'static str) -> StorageError {
     StorageError::with_source(
         StorageErrorCode::InvariantViolation,
-        StorageOperationFailure(message.to_owned()),
+        StateStoreError::invariant(message),
     )
 }
-
-#[derive(Debug)]
-struct StorageOperationFailure(String);
-
-impl std::fmt::Display for StorageOperationFailure {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for StorageOperationFailure {}
 
 fn invalid_agent_reservation() -> StorageError {
     StorageError::with_source(StorageErrorCode::InvalidData, InvalidAgentReservation)
@@ -1968,17 +2043,6 @@ impl std::fmt::Display for InvalidAgentRegistration {
 }
 
 impl std::error::Error for InvalidAgentRegistration {}
-
-#[derive(Debug)]
-struct MissingJob(String);
-
-impl std::fmt::Display for MissingJob {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "job `{}` not found", self.0)
-    }
-}
-
-impl std::error::Error for MissingJob {}
 
 fn invalid_pending_queue() -> StorageError {
     StorageError::with_source(StorageErrorCode::InvariantViolation, InvalidPendingQueue)
@@ -2030,7 +2094,7 @@ mod tests {
         JobSpec, JobStatus, ProcessResult, StopReason, TerminalResult, Timestamp,
     };
     use crate::state::storage_error::StorageErrorCode;
-    use crate::state::store::{AssignmentStartOutcome, QueuedAssignment, StopCommand};
+    use crate::state::{AssignmentStartOutcome, QueuedAssignment, StopCommand};
     use sqlx::Row;
     use std::{error::Error, num::NonZeroU32, path::PathBuf, str::FromStr, time::Duration};
     use uuid::Uuid;
@@ -3513,5 +3577,195 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(stop_request_count, 0);
+    }
+
+    #[tokio::test]
+    async fn recovery_restores_placement_only_after_a_timely_heartbeat() {
+        let store = SqliteStateStore::file_fixture().await;
+        let at = Timestamp::from_unix_millis;
+        let timeout = Duration::from_millis(100);
+        let old = test_agent("550e8400-e29b-41d4-a716-446655440010", 1);
+        store.register_agent(&old).await.unwrap();
+        store.sweep_liveness(at(101), timeout).await.unwrap();
+        let idle = test_agent("550e8400-e29b-41d4-a716-446655440011", 120);
+        store.register_agent(&idle).await.unwrap();
+        store.begin_recovery(at(500), timeout).await.unwrap();
+        let agents = store.list_agents().await.unwrap();
+        assert_eq!(crate::scheduler::select_agent(&agents), None);
+        let job = pending_job(501);
+        store.insert_pending_job(&job).await.unwrap();
+        let allocation = Allocation::new(
+            AllocationId::new(),
+            job.id(),
+            idle.id(),
+            NonZeroU32::MIN,
+            at(502),
+        );
+        assert_eq!(
+            store
+                .assign_allocation(allocation)
+                .await
+                .unwrap_err()
+                .code(),
+            StorageErrorCode::Conflict
+        );
+        assert!(
+            store
+                .sweep_liveness(at(599), timeout)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        store.update_heartbeat(old.id(), at(599)).await.unwrap();
+        store.update_heartbeat(idle.id(), at(599)).await.unwrap();
+        assert!(
+            store
+                .sweep_liveness(at(600), timeout)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store.get_agent(old.id()).await.unwrap().health(),
+            AgentHealth::Unhealthy
+        );
+        assert_eq!(
+            crate::scheduler::select_agent(&store.list_agents().await.unwrap()),
+            Some(idle.id())
+        );
+        assert_eq!(
+            store.sweep_liveness(at(699), timeout).await.unwrap(),
+            vec![idle.id()]
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_preserves_delivery_and_stop_without_extending_the_deadline() {
+        let path = database_path();
+        let at = Timestamp::from_unix_millis;
+        let timeout = Duration::from_millis(100);
+        let store = SqliteStateStore::open(&path).await.unwrap();
+        let (job, agent, allocation, queued) = submit_and_assign(&store, 100, 110).await;
+        store
+            .request_stop(job.id(), allocation.id(), agent.id())
+            .await
+            .unwrap();
+        store.close().await;
+        let store = SqliteStateStore::open(&path).await.unwrap();
+        store.begin_recovery(at(200), timeout).await.unwrap();
+        store.close().await;
+        let store = SqliteStateStore::open(&path).await.unwrap();
+        store
+            .begin_recovery(at(280), Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.list_queued_assignments(agent.id()).await.unwrap(),
+            vec![queued]
+        );
+        assert!(
+            store
+                .poll_stop(agent.id(), allocation.id())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .sweep_liveness(at(299), timeout)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let lease = Duration::from_secs(1);
+        assert_eq!(
+            store
+                .poll_assignment(agent.id(), at(299), lease)
+                .await
+                .unwrap()
+                .unwrap()
+                .1
+                .id(),
+            allocation.id()
+        );
+        store
+            .acknowledge_start(
+                job.id(),
+                agent.id(),
+                allocation.id(),
+                at(299),
+                at(299),
+                lease,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_job(job.id()).await.unwrap().status(),
+            JobStatus::Running
+        );
+        store.update_heartbeat(agent.id(), at(300)).await.unwrap();
+        assert_eq!(
+            store.get_agent(agent.id()).await.unwrap().health(),
+            AgentHealth::Unhealthy
+        );
+        assert_eq!(
+            store.sweep_liveness(at(300), timeout).await.unwrap(),
+            vec![agent.id()]
+        );
+        store.update_heartbeat(agent.id(), at(301)).await.unwrap();
+        let expired = store.get_agent(agent.id()).await.unwrap();
+        assert_eq!(expired.health(), AgentHealth::Unhealthy);
+        assert_eq!(expired.availability(), AgentAvailability::Idle);
+        assert_eq!(
+            store.get_job(job.id()).await.unwrap().status(),
+            JobStatus::Lost
+        );
+        assert!(
+            store
+                .poll_stop(agent.id(), allocation.id())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.list_pending_jobs().await.unwrap().is_empty());
+        assert!(
+            store
+                .sweep_liveness(at(401), timeout)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        store.close().await;
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_recovery_sweep_and_late_heartbeat_cannot_revive_assignment() {
+        let store = SqliteStateStore::file_fixture().await;
+        let (job, agent, _, _) = submit_and_assign(&store, 100, 110).await;
+        let at = Timestamp::from_unix_millis;
+        let timeout = Duration::from_millis(100);
+        store.begin_recovery(at(200), timeout).await.unwrap();
+        let (beat, sweep) = tokio::join!(
+            store.update_heartbeat(agent.id(), at(301)),
+            store.sweep_liveness(at(301), timeout)
+        );
+        beat.unwrap();
+        assert_eq!(sweep.unwrap(), vec![agent.id()]);
+        assert_eq!(
+            store.get_agent(agent.id()).await.unwrap().health(),
+            AgentHealth::Unhealthy
+        );
+        assert_eq!(
+            store.get_job(job.id()).await.unwrap().status(),
+            JobStatus::Lost
+        );
+        assert!(
+            store
+                .list_queued_assignments(agent.id())
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

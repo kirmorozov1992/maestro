@@ -3,6 +3,7 @@ use std::{error::Error, fmt};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum StateStoreError {
+    #[cfg(test)]
     LockPoisoned,
     NotFound {
         resource: &'static str,
@@ -58,6 +59,7 @@ impl StateStoreError {
 impl fmt::Display for StateStoreError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            #[cfg(test)]
             Self::LockPoisoned => formatter.write_str("state store mutex is poisoned"),
             Self::NotFound { resource, id } => write!(formatter, "{resource} `{id}` not found"),
             Self::AlreadyExists { resource, id } => {
@@ -80,8 +82,9 @@ impl Error for StateStoreError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Transition(error) => Some(error),
-            Self::LockPoisoned
-            | Self::NotFound { .. }
+            #[cfg(test)]
+            Self::LockPoisoned => None,
+            Self::NotFound { .. }
             | Self::AlreadyExists { .. }
             | Self::Conflict { .. }
             | Self::InvariantViolation { .. } => None,

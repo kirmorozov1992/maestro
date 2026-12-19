@@ -57,6 +57,7 @@ impl Agent {
         self.availability
     }
 
+    #[cfg(test)]
     pub(crate) fn update_last_heartbeat_at(&mut self, timestamp: Timestamp) {
         self.last_heartbeat_at = timestamp;
     }

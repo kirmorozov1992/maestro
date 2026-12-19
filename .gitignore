@@ -1,3 +1,8 @@
 /target
 /codex
 /.superpowers
+
+/maestro.db
+/maestro.db-journal
+/maestro.db-wal
+/maestro.db-shm

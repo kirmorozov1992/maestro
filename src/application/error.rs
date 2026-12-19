@@ -1,7 +1,27 @@
 use crate::{domain::TransitionError, error::AppError, state::error::StateStoreError};
 
+use crate::state::storage_error::{StorageError, StorageErrorCode};
+pub(crate) fn map_storage_error(error: StorageError) -> AppError {
+    use std::error::Error;
+    if let Some(source) = error.source() {
+        if let Some(domain) = source.downcast_ref::<StateStoreError>() {
+            return map_store_error(domain.clone());
+        }
+        if let Some(transition) = source.downcast_ref::<TransitionError>() {
+            return map_store_error(StateStoreError::Transition(transition.clone()));
+        }
+    }
+    match error.code() {
+        StorageErrorCode::Conflict
+        | StorageErrorCode::AlreadyExists
+        | StorageErrorCode::UniqueConstraint => AppError::conflict("state conflict"),
+        _ => AppError::internal("state store operation failed", error),
+    }
+}
 pub(crate) fn map_store_error(error: StateStoreError) -> AppError {
     match error {
+        #[cfg(test)]
+        StateStoreError::LockPoisoned => AppError::internal("state store operation failed", error),
         StateStoreError::NotFound { resource, id } => AppError::not_found(resource, id),
         StateStoreError::Transition(TransitionError::AllocationMissing {
             allocation_id: Some(id),
@@ -12,7 +32,7 @@ pub(crate) fn map_store_error(error: StateStoreError) -> AppError {
         conflict @ (StateStoreError::AlreadyExists { .. }
         | StateStoreError::Conflict { .. }
         | StateStoreError::Transition(_)) => AppError::conflict(conflict.to_string()),
-        internal @ (StateStoreError::LockPoisoned | StateStoreError::InvariantViolation { .. }) => {
+        internal @ StateStoreError::InvariantViolation { .. } => {
             AppError::internal("state store operation failed", internal)
         }
     }

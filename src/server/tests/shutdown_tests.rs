@@ -60,6 +60,7 @@ async fn server_that_schedules_before_event_ack(
                             super::super::current_timestamp().unwrap(),
                             Duration::from_secs(10),
                         )
+                        .await
                         .unwrap();
                 }
                 response
@@ -80,7 +81,7 @@ async fn server_that_schedules_before_event_ack(
 #[tokio::test]
 async fn unix_signals_reap_active_child_report_stopped_and_never_launch_queued_job() {
     for signal in [SignalKind::interrupt(), SignalKind::terminate()] {
-        let store = StateStore::default();
+        let store = server_store().await;
         let (address, server_stop, server) =
             server_that_schedules_before_event_ack(store.clone()).await;
         let temp_dir = SignalTestRoot::new();
@@ -89,7 +90,7 @@ async fn unix_signals_reap_active_child_report_stopped_and_never_launch_queued_j
         let mut agent = spawn_signal_agent(address, root);
         let release = FixtureRelease::new(vec![root.join("release"), root.join("queued/release")]);
         tokio::time::timeout(Duration::from_secs(4), async {
-            while store.list_agents().unwrap().is_empty() {
+            while store.list_agents().await.unwrap().is_empty() {
                 tokio::task::yield_now().await;
             }
         })
@@ -103,6 +104,7 @@ async fn unix_signals_reap_active_child_report_stopped_and_never_launch_queued_j
                 super::super::current_timestamp().unwrap(),
                 Duration::from_secs(10),
             )
+            .await
             .unwrap();
         super::stop_tests::await_status(&store, running, JobStatus::Running).await;
         tokio::time::timeout(Duration::from_secs(4), async {
@@ -131,13 +133,20 @@ async fn unix_signals_reap_active_child_report_stopped_and_never_launch_queued_j
             "direct child must already be absent when agent exits"
         );
         assert!(agent.id().is_none());
-        assert_eq!(store.get_job(running).unwrap().status(), JobStatus::Stopped);
-        assert_eq!(store.get_job(queued).unwrap().status(), JobStatus::Assigned);
+        assert_eq!(
+            store.get_job(running).await.unwrap().status(),
+            JobStatus::Stopped
+        );
+        assert_eq!(
+            store.get_job(queued).await.unwrap().status(),
+            JobStatus::Assigned
+        );
         assert!(!root.join("queued/ready").exists());
-        assert_eq!(store.get_job(queued).unwrap().started_at(), None);
+        assert_eq!(store.get_job(queued).await.unwrap().started_at(), None);
         assert_eq!(
             store
-                .list_queued_assignments(store.list_agents().unwrap()[0].id())
+                .list_queued_assignments(store.list_agents().await.unwrap()[0].id())
+                .await
                 .unwrap()
                 .len(),
             1

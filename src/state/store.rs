@@ -9,8 +9,7 @@ use std::{
     time::Duration,
 };
 
-// Application services use this crate-private boundary for synchronous state
-// operations.
+// Reference implementation for the original synchronous store tests.
 #[derive(Clone, Default)]
 pub(crate) struct StateStore {
     inner: Arc<Mutex<StoreState>>,
@@ -28,49 +27,7 @@ struct StoreState {
     stop_requests: HashMap<AllocationId, StopCommand>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct QueuedAssignment {
-    job_id: JobId,
-    agent_id: AgentId,
-    allocation_id: AllocationId,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct StopCommand {
-    pub(crate) job_id: JobId,
-    pub(crate) allocation_id: AllocationId,
-    pub(crate) agent_id: AgentId,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum AssignmentStartOutcome {
-    Started,
-    Duplicate,
-    Expired,
-}
-
-impl QueuedAssignment {
-    pub(crate) const fn new(job_id: JobId, agent_id: AgentId, allocation_id: AllocationId) -> Self {
-        Self {
-            job_id,
-            agent_id,
-            allocation_id,
-        }
-    }
-
-    pub(crate) const fn job_id(self) -> JobId {
-        self.job_id
-    }
-
-    pub(crate) const fn agent_id(self) -> AgentId {
-        self.agent_id
-    }
-
-    pub(crate) const fn allocation_id(self) -> AllocationId {
-        self.allocation_id
-    }
-}
-
+use super::{AssignmentStartOutcome, QueuedAssignment, StopCommand};
 impl StateStore {
     fn lock(&self) -> Result<MutexGuard<'_, StoreState>, StateStoreError> {
         self.inner.lock().map_err(|_| StateStoreError::LockPoisoned)
@@ -1470,6 +1427,35 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn delivery_and_completion_release_the_agent() {
+        let store = StateStore::default();
+        let (j, a, id) = (job_id(1), agent_id(1), allocation_id(1));
+        store.create_job(job(j, 100)).unwrap();
+        store.register_agent(agent(a, 100)).unwrap();
+        store.assign_allocation(allocation(id, j, a, 200)).unwrap();
+        let now = Timestamp::from_unix_millis(201);
+        let timeout = Duration::from_secs(1);
+        assert!(store.poll_assignment(a, now, timeout).unwrap().is_some());
+        store
+            .acknowledge_start(j, a, id, now, now, timeout)
+            .unwrap();
+        let event = JobEvent::Finished {
+            job_id: j,
+            allocation_id: id,
+            agent_id: a,
+            occurred_at: now,
+            result: ProcessResult::Exited { exit_code: 0 },
+        };
+        assert_eq!(
+            store.append_agent_event(&event, now, timeout).unwrap(),
+            ApplyOutcome::Applied
+        );
+        assert_eq!(
+            store.list_agents().unwrap()[0].availability(),
+            AgentAvailability::Idle
+        );
+    }
     #[test]
     fn expire_assignments_marks_due_assignment_lost_and_releases_reservation() {
         let store = StateStore::default();

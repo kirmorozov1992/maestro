@@ -61,6 +61,7 @@ pub(crate) struct Environment {
     poll_interval_secs: Option<OsString>,
     liveness_timeout_secs: Option<OsString>,
     assignment_timeout_secs: Option<OsString>,
+    state_db: Option<OsString>,
     scheduler_interval_secs: Option<OsString>,
     working_dir: Option<OsString>,
 }
@@ -75,6 +76,7 @@ impl Environment {
             poll_interval_secs: env::var_os(ENV_POLL_INTERVAL_SECS),
             liveness_timeout_secs: env::var_os(ENV_LIVENESS_TIMEOUT_SECS),
             assignment_timeout_secs: env::var_os(ENV_ASSIGNMENT_TIMEOUT_SECS),
+            state_db: env::var_os("MAESTRO_STATE_DB"),
             scheduler_interval_secs: env::var_os(ENV_SCHEDULER_INTERVAL_SECS),
             working_dir: env::var_os(ENV_WORKING_DIR),
         }
@@ -83,6 +85,7 @@ impl Environment {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ServerConfig {
+    pub(crate) state_db: PathBuf,
     pub(crate) bind_addr: SocketAddr,
     pub(crate) liveness_timeout: Duration,
     pub(crate) assignment_timeout: Duration,
@@ -151,6 +154,7 @@ pub(crate) fn server(
     cli_liveness_timeout_secs: Option<u64>,
     cli_assignment_timeout_secs: Option<u64>,
     cli_scheduler_interval_secs: Option<u64>,
+    cli_db: Option<PathBuf>,
     environment: &Environment,
 ) -> Result<ServerConfig, ConfigError> {
     let bind_addr = resolve_value(
@@ -178,7 +182,16 @@ pub(crate) fn server(
         ENV_SCHEDULER_INTERVAL_SECS,
     )?;
 
+    let state_db = cli_db
+        .or_else(|| environment.state_db.as_ref().map(PathBuf::from))
+        .unwrap_or_else(|| "maestro.db".into());
+    if state_db.as_os_str().is_empty() || state_db == Path::new(":memory:") {
+        return Err(ConfigError::InvalidValue {
+            setting: "MAESTRO_STATE_DB",
+        });
+    }
     Ok(ServerConfig {
+        state_db,
         bind_addr,
         liveness_timeout: positive_duration(liveness_timeout_secs, ENV_LIVENESS_TIMEOUT_SECS)?,
         assignment_timeout: positive_duration(
@@ -341,7 +354,7 @@ mod tests {
     fn resolves_defaults_for_all_modes() {
         let environment = Environment::default();
         let server_config =
-            server(None, None, None, None, &environment).expect("defaults are valid");
+            server(None, None, None, None, None, &environment).expect("defaults are valid");
         let client_config = client(None, &environment).expect("defaults are valid");
         let agent_config =
             agent(None, None, None, None, None, &environment).expect("defaults are valid");
@@ -491,9 +504,9 @@ mod tests {
         let env_client = client(None, &environment).expect("environment value is valid");
         let cli_client = client(Some(address(9002)), &environment)
             .expect("CLI value should override environment");
-        let server_config =
-            server(None, None, None, None, &environment).expect("environment values are valid");
-        let cli_server_config = server(None, None, Some(11), Some(3), &environment)
+        let server_config = server(None, None, None, None, None, &environment)
+            .expect("environment values are valid");
+        let cli_server_config = server(None, None, Some(11), Some(3), None, &environment)
             .expect("CLI values should override the environment");
         let agent_config = agent(None, None, None, None, None, &environment)
             .expect("environment values are valid");
@@ -548,15 +561,15 @@ mod tests {
         let environment = Environment::default();
 
         assert!(matches!(
-            server(None, Some(0), None, None, &environment),
+            server(None, Some(0), None, None, None, &environment),
             Err(ConfigError::ZeroDuration { .. })
         ));
         assert!(matches!(
-            server(None, None, Some(0), None, &environment),
+            server(None, None, Some(0), None, None, &environment),
             Err(ConfigError::ZeroDuration { .. })
         ));
         assert!(matches!(
-            server(None, None, None, Some(0), &environment),
+            server(None, None, None, Some(0), None, &environment),
             Err(ConfigError::ZeroDuration { .. })
         ));
         assert!(matches!(
@@ -588,7 +601,7 @@ mod tests {
             },
         ] {
             assert!(matches!(
-                server(None, None, None, None, &environment),
+                server(None, None, None, None, None, &environment),
                 Err(ConfigError::ZeroDuration { .. })
             ));
         }
@@ -639,5 +652,28 @@ mod tests {
             config.working_dir,
             expected.canonicalize().expect("path exists")
         );
+    }
+
+    #[test]
+    fn server_database_precedence_and_validation() {
+        let resolve = |path, env: &Environment| {
+            server(None, None, None, None, path, env).map(|config| config.state_db)
+        };
+        assert_eq!(
+            resolve(None, &Environment::default()).unwrap(),
+            PathBuf::from("maestro.db")
+        );
+        let env = Environment {
+            state_db: Some("env.db".into()),
+            ..Environment::default()
+        };
+        assert_eq!(resolve(None, &env).unwrap(), PathBuf::from("env.db"));
+        assert_eq!(
+            resolve(Some("cli.db".into()), &env).unwrap(),
+            PathBuf::from("cli.db")
+        );
+        for path in ["", ":memory:"] {
+            assert!(resolve(Some(path.into()), &env).is_err());
+        }
     }
 }

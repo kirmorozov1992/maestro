@@ -5,7 +5,7 @@ use crate::{
     error::{AppError, ErrorKind},
     scheduler::{Scheduler, SchedulerError, TickOutcome},
     scheduler_loop::{SchedulerLoop, SchedulerLoopError},
-    state::store::{AssignmentStartOutcome, StateStore},
+    state::{AssignmentStartOutcome, StateStore},
     transport::v1::{
         AgentResponse, AllocationEventRequest, AssignmentResponse, CreateJobRequest, ErrorResponse,
         EventReportResponse, HealthResponse, JobListResponse, JobResponse, RegisterAgentRequest,
@@ -33,6 +33,8 @@ use std::{
 use tokio::net::TcpListener;
 
 pub(crate) enum ServerError {
+    Storage(crate::state::storage_error::StorageError),
+    StartupClock(&'static str),
     Runtime(io::Error),
     Bind(io::Error),
     ShutdownSignal(io::Error),
@@ -50,6 +52,8 @@ impl fmt::Debug for ServerError {
 impl fmt::Display for ServerError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::StartupClock(reason) => formatter.write_str(reason),
+            Self::Storage(e) => e.fmt(formatter),
             Self::Runtime(_) => formatter.write_str("server runtime could not be created"),
             Self::Bind(_) => formatter.write_str("server could not bind to the configured address"),
             Self::Serve(_) => formatter.write_str("HTTP server stopped with an I/O error"),
@@ -67,6 +71,8 @@ impl fmt::Display for ServerError {
 impl Error for ServerError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::StartupClock(_) => None,
+            Self::Storage(e) => Some(e),
             Self::Runtime(source)
             | Self::Bind(source)
             | Self::Serve(source)
@@ -93,10 +99,23 @@ pub(crate) fn run(config: ServerConfig) -> Result<(), ServerError> {
         .map_err(ServerError::Runtime)?;
     runtime.block_on(async move {
         let shutdown = shutdown_signal().map_err(ServerError::ShutdownSignal)?;
-        let listener = TcpListener::bind(config.bind_addr)
+        let store = StateStore::open(&config.state_db)
             .await
-            .map_err(ServerError::Bind)?;
-        run_with_listener(config, listener, shutdown).await
+            .map_err(ServerError::Storage)?;
+        let result = async {
+            let startup = current_timestamp().map_err(ServerError::StartupClock)?;
+            store
+                .begin_recovery(startup, config.liveness_timeout)
+                .await
+                .map_err(ServerError::Storage)?;
+            let listener = TcpListener::bind(config.bind_addr)
+                .await
+                .map_err(ServerError::Bind)?;
+            run_with_listener(config, listener, shutdown, store.clone()).await
+        }
+        .await;
+        store.close().await;
+        result
     })
 }
 
@@ -114,12 +133,13 @@ async fn run_with_listener<Shutdown>(
     config: ServerConfig,
     listener: TcpListener,
     shutdown: Shutdown,
+    store: StateStore,
 ) -> Result<(), ServerError>
 where
     Shutdown: Future<Output = ()> + Send + 'static,
 {
     let bind_addr = listener.local_addr().map_err(ServerError::Bind)?;
-    let store = StateStore::default();
+
     let state = server_state(store.clone(), config.assignment_timeout);
     let mut scheduler_loop =
         SchedulerLoop::new(config.scheduler_interval).map_err(ServerError::SchedulerLoop)?;
@@ -139,7 +159,7 @@ where
     let serve_result = axum::serve(listener, router(state))
         .with_graceful_shutdown(shutdown)
         .await;
-    let scheduler_result = scheduler_loop.stop();
+    let scheduler_result = scheduler_loop.stop().await;
 
     serve_result.map_err(ServerError::Serve)?;
     scheduler_result.map_err(ServerError::SchedulerLoop)?;
@@ -198,6 +218,7 @@ async fn create_job(
     match state
         .jobs
         .submit_job(request.into_submission(), submitted_at)
+        .await
     {
         Ok(job) => {
             tracing::info!(
@@ -215,7 +236,7 @@ async fn create_job(
 }
 
 async fn list_jobs(State(state): State<Arc<ServerState>>) -> Response {
-    match state.jobs.list_job_details() {
+    match state.jobs.list_job_details().await {
         Ok(jobs) => {
             let items = jobs.iter().map(job_response).collect();
             (StatusCode::OK, Json(JobListResponse { items })).into_response()
@@ -236,7 +257,7 @@ async fn get_job(
         Ok(id) => id,
         Err(_) => return invalid_job_id_response(),
     };
-    match state.jobs.get_job_details(id) {
+    match state.jobs.get_job_details(id).await {
         Ok(job) => (StatusCode::OK, Json(job_response(&job))).into_response(),
         Err(error) => app_error_response(error),
     }
@@ -258,7 +279,7 @@ async fn stop_job(
         Ok(timestamp) => timestamp,
         Err(reason) => return clock_error_response(reason),
     };
-    match state.jobs.stop_job(id, stopped_at) {
+    match state.jobs.stop_job(id, stopped_at).await {
         Ok(outcome) => {
             let status = match outcome {
                 StopOutcome::Completed(_) => StatusCode::OK,
@@ -285,6 +306,7 @@ async fn register_agent(
     match state
         .agents
         .register_agent(AgentId::new(), request.address, registered_at)
+        .await
     {
         Ok(agent) => (StatusCode::CREATED, Json(AgentResponse::from(&agent))).into_response(),
         Err(error) => app_error_response(error),
@@ -307,7 +329,7 @@ async fn heartbeat_agent(
         Ok(timestamp) => timestamp,
         Err(reason) => return clock_error_response(reason),
     };
-    match state.agents.heartbeat(id, timestamp) {
+    match state.agents.heartbeat(id, timestamp).await {
         Ok(agent) => (StatusCode::OK, Json(AgentResponse::from(&agent))).into_response(),
         Err(error) => app_error_response(error),
     }
@@ -332,6 +354,7 @@ async fn next_assignment(
     match state
         .agents
         .poll_assignment(id, now, state.assignment_timeout)
+        .await
     {
         Ok(Some(assignment)) => (
             StatusCode::OK,
@@ -359,7 +382,7 @@ async fn poll_stop(
         Ok(id) => id,
         Err(_) => return invalid_allocation_id_response(),
     };
-    match state.agents.poll_stop(agent, allocation) {
+    match state.agents.poll_stop(agent, allocation).await {
         Ok(Some(command)) => {
             (StatusCode::OK, Json(StopCommandResponse::from(command))).into_response()
         }
@@ -397,14 +420,18 @@ async fn report_allocation_event(
                 Ok(timestamp) => timestamp,
                 Err(reason) => return clock_error_response(reason),
             };
-            match state.agents.acknowledge_start(
-                job_id,
-                agent_id,
-                allocation_id,
-                now,
-                occurred_at,
-                state.assignment_timeout,
-            ) {
+            match state
+                .agents
+                .acknowledge_start(
+                    job_id,
+                    agent_id,
+                    allocation_id,
+                    now,
+                    occurred_at,
+                    state.assignment_timeout,
+                )
+                .await
+            {
                 Ok(AssignmentStartOutcome::Started) => {
                     tracing::info!(
                         event = "job_started", %job_id, %allocation_id, %agent_id,
@@ -429,6 +456,7 @@ async fn report_allocation_event(
             match state
                 .agents
                 .report_allocation_event(&event, now, state.assignment_timeout)
+                .await
             {
                 Ok(outcome) => {
                     if outcome == ApplyOutcome::Applied {
@@ -566,34 +594,43 @@ fn scheduler_tick_with_clock<Clock>(
     agents: AgentsService,
     config: &ServerConfig,
     mut clock: Clock,
-) -> impl FnMut() -> Result<(), SchedulerError> + Send + 'static
+) -> impl FnMut() -> std::pin::Pin<Box<dyn Future<Output = Result<(), SchedulerError>> + Send>>
++ Send
++ 'static
 where
     Clock: FnMut() -> Result<Timestamp, &'static str> + Send + 'static,
 {
     let liveness_timeout = config.liveness_timeout;
     let assignment_timeout = config.assignment_timeout;
     move || {
-        let now = match clock() {
-            Ok(now) => now,
-            Err(reason) => {
-                tracing::error!(event = "scheduler_clock_failed", reason);
+        let time = clock();
+        let scheduler = scheduler.clone();
+        let agents = agents.clone();
+        Box::pin(async move {
+            let now = match time {
+                Ok(now) => now,
+                Err(reason) => {
+                    tracing::error!(event = "scheduler_clock_failed", reason);
+                    return Ok(());
+                }
+            };
+            if let Err(error) = agents.sweep_liveness(now, liveness_timeout).await {
+                tracing::error!(event = "agent_liveness_sweep_failed", error = %error);
                 return Ok(());
             }
-        };
-        if let Err(error) = agents.sweep_liveness(now, liveness_timeout) {
-            tracing::error!(event = "agent_liveness_sweep_failed", error = %error);
-            return Ok(());
-        }
-        if let TickOutcome::Assigned(assignment) = scheduler.tick(now, assignment_timeout)? {
-            tracing::info!(
-                event = "job_assigned",
-                job_id = %assignment.job_id(),
-                allocation_id = %assignment.allocation_id(),
-                agent_id = %assignment.agent_id(),
-                occurred_at_ms = now.as_unix_millis()
-            );
-        }
-        Ok(())
+            if let TickOutcome::Assigned(assignment) =
+                scheduler.tick(now, assignment_timeout).await?
+            {
+                tracing::info!(
+                    event = "job_assigned",
+                    job_id = %assignment.job_id(),
+                    allocation_id = %assignment.allocation_id(),
+                    agent_id = %assignment.agent_id(),
+                    occurred_at_ms = now.as_unix_millis()
+                );
+            }
+            Ok(())
+        })
     }
 }
 
@@ -643,7 +680,7 @@ mod tests {
             Agent, AgentId, Allocation, AllocationId, Job, JobId, JobSpec, JobStatus, Timestamp,
         },
         scheduler::Scheduler,
-        state::store::StateStore,
+        state::StateStore,
     };
     use serde_json::{Value, json};
     use std::{
@@ -655,8 +692,15 @@ mod tests {
     };
     use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
 
+    // A cancelled HTTP request can retire the pool's only connection.
+    // File-backed fixtures keep the schema and committed rows across reconnects.
+    async fn server_store() -> StateStore {
+        StateStore::file_fixture().await
+    }
+
     fn config() -> ServerConfig {
         ServerConfig {
+            state_db: "maestro.db".into(),
             bind_addr: "127.0.0.1:0".parse().expect("fixture address is valid"),
             liveness_timeout: Duration::from_secs(30),
             assignment_timeout: Duration::from_secs(1),
@@ -664,8 +708,8 @@ mod tests {
         }
     }
 
-    fn assigned_store() -> (StateStore, JobId) {
-        let store = StateStore::default();
+    async fn assigned_store() -> (StateStore, JobId) {
+        let store = server_store().await;
         let job_id = "00000000-0000-4000-8000-000000000001"
             .parse::<JobId>()
             .expect("fixture job id is valid");
@@ -677,18 +721,20 @@ mod tests {
             .expect("fixture allocation id is valid");
         let assigned_at = Timestamp::from_unix_millis(1_000);
         store
-            .create_job(Job::new(
+            .insert_pending_job(&Job::new(
                 job_id,
                 JobSpec::new("echo", Vec::new(), None, None).expect("fixture job spec is valid"),
                 assigned_at,
             ))
+            .await
             .expect("fixture job should be stored");
         store
-            .register_agent(Agent::new(
+            .register_agent(&Agent::new(
                 agent_id,
                 "worker.example:9000".into(),
                 assigned_at,
             ))
+            .await
             .expect("fixture agent should be stored");
         store
             .assign_allocation(Allocation::new(
@@ -698,31 +744,34 @@ mod tests {
                 NonZeroU32::MIN,
                 assigned_at,
             ))
+            .await
             .expect("fixture allocation should be stored");
         (store, job_id)
     }
 
-    fn agent_assignment_store() -> (StateStore, JobId, AgentId, AllocationId) {
-        let store = StateStore::default();
+    async fn agent_assignment_store() -> (StateStore, JobId, AgentId, AllocationId) {
+        let store = server_store().await;
         let job_id = JobId::new();
         let agent_id = AgentId::new();
         let allocation_id = AllocationId::new();
         let assigned_at = Timestamp::from_unix_millis(1_000);
         let env = BTreeMap::from([("TOKEN".to_owned(), "must-not-leak".to_owned())]);
         store
-            .create_job(Job::new(
+            .insert_pending_job(&Job::new(
                 job_id,
                 JobSpec::new("echo", Vec::new(), Some(env), None)
                     .expect("fixture job spec is valid"),
                 assigned_at,
             ))
+            .await
             .expect("fixture job should be stored");
         store
-            .register_agent(Agent::new(
+            .register_agent(&Agent::new(
                 agent_id,
                 "worker.example:9000".into(),
                 assigned_at,
             ))
+            .await
             .expect("fixture agent should be stored");
         store
             .assign_allocation(Allocation::new(
@@ -732,6 +781,7 @@ mod tests {
                 NonZeroU32::MIN,
                 assigned_at,
             ))
+            .await
             .expect("fixture allocation should be stored");
         (store, job_id, agent_id, allocation_id)
     }
@@ -854,9 +904,14 @@ mod tests {
             .expect("ephemeral listener should bind");
         let address: SocketAddr = listener.local_addr().expect("listener has an address");
         let (shutdown_sender, shutdown_receiver) = oneshot::channel();
-        let server = tokio::spawn(super::run_with_listener(config(), listener, async move {
-            let _ = shutdown_receiver.await;
-        }));
+        let server = tokio::spawn(super::run_with_listener(
+            config(),
+            listener,
+            async move {
+                let _ = shutdown_receiver.await;
+            },
+            server_store().await,
+        ));
 
         let response = tokio::task::spawn_blocking(move || {
             let mut stream = std::net::TcpStream::connect(address)
@@ -893,7 +948,7 @@ mod tests {
 
     #[tokio::test]
     async fn jobs_http_routes_create_list_and_get_safe_job_responses() {
-        let (address, shutdown_sender, server) = start_test_router(StateStore::default()).await;
+        let (address, shutdown_sender, server) = start_test_router(server_store().await).await;
         let create = http_request(
             address,
             "POST",
@@ -932,7 +987,7 @@ mod tests {
     #[tokio::test]
     async fn json_body_limit_accepts_exact_limit_and_rejects_one_byte_over_safely() {
         const EXPECTED_LIMIT_BYTES: usize = 1_048_576;
-        let (address, shutdown_sender, server) = start_test_router(StateStore::default()).await;
+        let (address, shutdown_sender, server) = start_test_router(server_store().await).await;
         let valid_json = r#"{"command":"echo","args":["request-marker"]}"#;
         let body_at_limit = format!(
             "{valid_json}{}",
@@ -971,7 +1026,7 @@ mod tests {
 
     #[tokio::test]
     async fn jobs_http_routes_return_safe_input_and_lookup_errors() {
-        let (address, shutdown_sender, server) = start_test_router(StateStore::default()).await;
+        let (address, shutdown_sender, server) = start_test_router(server_store().await).await;
         let malformed = http_request(
             address,
             "POST",
@@ -1023,7 +1078,7 @@ mod tests {
 
     #[tokio::test]
     async fn job_requests_preserve_unicode_and_reject_invalid_spec_without_inserting_jobs() {
-        let store = StateStore::default();
+        let store = server_store().await;
         let (address, shutdown_sender, server) = start_test_router(store.clone()).await;
         let request = json!({
             "command": "программа",
@@ -1062,14 +1117,14 @@ mod tests {
             );
             assert!(!response.contains("private-value"));
         }
-        assert_eq!(store.list_jobs().unwrap().len(), 1);
+        assert_eq!(store.list_jobs().await.unwrap().len(), 1);
         shutdown_sender.send(()).unwrap();
         server.await.unwrap().unwrap();
     }
 
     #[tokio::test]
     async fn invalid_allocation_result_does_not_change_assignment() {
-        let (store, job_id, agent_id, allocation_id) = agent_assignment_store();
+        let (store, job_id, agent_id, allocation_id) = agent_assignment_store().await;
         let (address, shutdown_sender, server) =
             start_test_router_with_timeout(store.clone(), Duration::from_millis(u64::MAX)).await;
         let path = format!("/v1/allocations/{allocation_id}/events");
@@ -1081,21 +1136,27 @@ mod tests {
         assert_eq!(response_status(&rejected), 422);
         assert_eq!(response_json(&rejected)["code"], "invalid_input");
         assert!(!rejected.contains("private-value"));
-        assert_eq!(store.get_job(job_id).unwrap().status(), JobStatus::Assigned);
+        assert_eq!(
+            store.get_job(job_id).await.unwrap().status(),
+            JobStatus::Assigned
+        );
         let mut valid = request;
         valid["result"] = json!({"type":"spawn_failed"});
         assert_eq!(
             response_status(&http_request(address, "POST", &path, &valid.to_string()).await),
             200
         );
-        assert_eq!(store.get_job(job_id).unwrap().status(), JobStatus::Failed);
+        assert_eq!(
+            store.get_job(job_id).await.unwrap().status(),
+            JobStatus::Failed
+        );
         shutdown_sender.send(()).unwrap();
         server.await.unwrap().unwrap();
     }
 
     #[tokio::test]
     async fn json_rejections_preserve_unsupported_media_type_safely() {
-        let (address, shutdown_sender, server) = start_test_router(StateStore::default()).await;
+        let (address, shutdown_sender, server) = start_test_router(server_store().await).await;
         let response = http_request_with_content_type(
             address,
             "POST",
@@ -1120,7 +1181,7 @@ mod tests {
 
     #[tokio::test]
     async fn jobs_http_stop_maps_completed_requested_and_conflict_outcomes() {
-        let (address, shutdown_sender, server) = start_test_router(StateStore::default()).await;
+        let (address, shutdown_sender, server) = start_test_router(server_store().await).await;
         let create = http_request(address, "POST", "/v1/jobs", r#"{"command":"echo"}"#).await;
         let pending_job_id = response_json(&create)["id"]
             .as_str()
@@ -1145,7 +1206,7 @@ mod tests {
             .expect("test server task should finish")
             .expect("test router should stop cleanly");
 
-        let (assigned_store, assigned_job_id) = assigned_store();
+        let (assigned_store, assigned_job_id) = assigned_store().await;
         let store_snapshot = assigned_store.clone();
         let (address, shutdown_sender, server) = start_test_router(assigned_store).await;
         let assigned_path = format!("/v1/jobs/{assigned_job_id}");
@@ -1163,7 +1224,11 @@ mod tests {
             assigned_job_id.to_string()
         );
         assert_eq!(
-            store_snapshot.get_job(assigned_job_id).unwrap().status(),
+            store_snapshot
+                .get_job(assigned_job_id)
+                .await
+                .unwrap()
+                .status(),
             JobStatus::Assigned
         );
 
@@ -1178,7 +1243,7 @@ mod tests {
 
     #[tokio::test]
     async fn agent_registration_heartbeat_and_empty_poll_routes_work() {
-        let (address, shutdown_sender, server) = start_test_router(StateStore::default()).await;
+        let (address, shutdown_sender, server) = start_test_router(server_store().await).await;
         let registered = http_request(
             address,
             "POST",
@@ -1231,7 +1296,7 @@ mod tests {
 
     #[tokio::test]
     async fn agent_routes_return_not_found_for_unknown_agents() {
-        let (address, shutdown_sender, server) = start_test_router(StateStore::default()).await;
+        let (address, shutdown_sender, server) = start_test_router(server_store().await).await;
         let unknown_agent_id = AgentId::new();
         let heartbeat_path = format!("/v1/agents/{unknown_agent_id}/heartbeat");
         let heartbeat = http_request(address, "POST", &heartbeat_path, "").await;
@@ -1254,12 +1319,12 @@ mod tests {
 
     #[tokio::test]
     async fn assignment_poll_is_sticky_and_delivers_env_only_in_execution_payload() {
-        let (store, job_id, agent_id, allocation_id) = agent_assignment_store();
+        let (store, job_id, agent_id, allocation_id) = agent_assignment_store().await;
         let (address, shutdown_sender, server) =
             start_test_router_with_timeout(store.clone(), Duration::from_millis(u64::MAX)).await;
         let path = format!("/v1/agents/{agent_id}/assignments/next");
 
-        let before = store.get_job_with_allocation(job_id).unwrap();
+        let before = store.get_job_with_allocation(job_id).await.unwrap();
         let first = http_request(address, "GET", &path, "").await;
         assert_eq!(response_status(&first), 200);
         let first_json = response_json(&first);
@@ -1276,7 +1341,7 @@ mod tests {
         assert_eq!(repeated_json["job"], first_json["job"]);
         assert_eq!(repeated_json["allocation"], first_json["allocation"]);
         assert_eq!(repeated_json["execution"], first_json["execution"]);
-        assert_eq!(store.get_job_with_allocation(job_id).unwrap(), before);
+        assert_eq!(store.get_job_with_allocation(job_id).await.unwrap(), before);
 
         shutdown_sender
             .send(())
@@ -1289,17 +1354,18 @@ mod tests {
 
     #[tokio::test]
     async fn allocation_events_check_ownership_staleness_and_terminal_duplicates() {
-        let (store, job_id, agent_id, allocation_id) = agent_assignment_store();
+        let (store, job_id, agent_id, allocation_id) = agent_assignment_store().await;
         let (address, shutdown_sender, server) =
             start_test_router_with_timeout(store.clone(), Duration::from_millis(u64::MAX)).await;
         let path = format!("/v1/allocations/{allocation_id}/events");
         let foreign_agent_id = AgentId::new();
         store
-            .register_agent(Agent::new(
+            .register_agent(&Agent::new(
                 foreign_agent_id,
                 "foreign-worker.example:9000".into(),
                 Timestamp::from_unix_millis(1_000),
             ))
+            .await
             .expect("foreign agent fixture should be stored");
         let unknown_allocation_id = AllocationId::new();
         let unknown_path = format!("/v1/allocations/{unknown_allocation_id}/events");
@@ -1335,11 +1401,14 @@ mod tests {
         assert_eq!(response_status(&started), 200);
         assert_eq!(response_json(&started)["outcome"], "applied");
 
-        let running = store.get_job_with_allocation(job_id).unwrap();
+        let running = store.get_job_with_allocation(job_id).await.unwrap();
         let repeated_start = http_request(address, "POST", &path, &started_body).await;
         assert_eq!(response_status(&repeated_start), 200);
         assert_eq!(response_json(&repeated_start)["outcome"], "duplicate");
-        assert_eq!(store.get_job_with_allocation(job_id).unwrap(), running);
+        assert_eq!(
+            store.get_job_with_allocation(job_id).await.unwrap(),
+            running
+        );
 
         let stale_finish = http_request(
             address,
@@ -1364,7 +1433,7 @@ mod tests {
         assert_eq!(response_json(&duplicate)["outcome"], "duplicate");
 
         assert_eq!(
-            store.get_job(job_id).unwrap().status(),
+            store.get_job(job_id).await.unwrap().status(),
             JobStatus::Succeeded
         );
         shutdown_sender
@@ -1378,7 +1447,7 @@ mod tests {
 
     #[tokio::test]
     async fn start_event_cannot_bypass_assignment_deadline() {
-        let (store, job_id, agent_id, allocation_id) = agent_assignment_store();
+        let (store, job_id, agent_id, allocation_id) = agent_assignment_store().await;
         let (address, shutdown_sender, server) =
             start_test_router_with_timeout(store.clone(), Duration::from_millis(1)).await;
         let path = format!("/v1/allocations/{allocation_id}/events");
@@ -1390,7 +1459,10 @@ mod tests {
 
         assert_eq!(response_status(&response), 409);
         assert_eq!(response_json(&response)["code"], "conflict");
-        assert_eq!(store.get_job(job_id).unwrap().status(), JobStatus::Lost);
+        assert_eq!(
+            store.get_job(job_id).await.unwrap().status(),
+            JobStatus::Lost
+        );
 
         shutdown_sender
             .send(())
@@ -1403,7 +1475,7 @@ mod tests {
 
     #[tokio::test]
     async fn terminal_event_cannot_bypass_unstarted_assignment_deadline() {
-        let (store, job_id, agent_id, allocation_id) = agent_assignment_store();
+        let (store, job_id, agent_id, allocation_id) = agent_assignment_store().await;
         let (address, shutdown_sender, server) =
             start_test_router_with_timeout(store.clone(), Duration::from_millis(1)).await;
         let path = format!("/v1/allocations/{allocation_id}/events");
@@ -1415,7 +1487,10 @@ mod tests {
 
         assert_eq!(response_status(&response), 409);
         assert_eq!(response_json(&response)["code"], "conflict");
-        assert_eq!(store.get_job(job_id).unwrap().status(), JobStatus::Lost);
+        assert_eq!(
+            store.get_job(job_id).await.unwrap().status(),
+            JobStatus::Lost
+        );
 
         shutdown_sender
             .send(())
@@ -1426,10 +1501,10 @@ mod tests {
             .expect("test router should stop cleanly");
     }
 
-    #[test]
-    fn scheduler_tick_uses_the_shared_assignment_timeout() {
+    #[tokio::test]
+    async fn scheduler_tick_uses_the_shared_assignment_timeout() {
         let config = config();
-        let (store, job_id) = assigned_store();
+        let (store, job_id) = assigned_store().await;
         let state = super::server_state(store.clone(), config.assignment_timeout);
         let mut tick = super::scheduler_tick_with_clock(
             Scheduler::new(store.clone()),
@@ -1438,33 +1513,38 @@ mod tests {
             || Ok(Timestamp::from_unix_millis(2_000)),
         );
 
-        tick().expect("scheduler tick should succeed");
+        tick().await.expect("scheduler tick should succeed");
 
-        assert_eq!(store.get_job(job_id).unwrap().status(), JobStatus::Lost);
-        let allocation = store.get_allocation_for_job(job_id).unwrap().unwrap();
-        let agent = store.get_agent(allocation.agent_id()).unwrap();
+        assert_eq!(
+            store.get_job(job_id).await.unwrap().status(),
+            JobStatus::Lost
+        );
+        let allocation = store.get_allocation_for_job(job_id).await.unwrap().unwrap();
+        let agent = store.get_agent(allocation.agent_id()).await.unwrap();
         assert_eq!(agent.health(), crate::domain::AgentHealth::Healthy);
     }
 
-    #[test]
-    fn expired_agent_cannot_receive_a_pending_job_in_the_same_tick() {
+    #[tokio::test]
+    async fn expired_agent_cannot_receive_a_pending_job_in_the_same_tick() {
         use crate::domain::AgentHealth;
 
         let config = config();
-        let store = StateStore::default();
+        let store = server_store().await;
         let agent_id = AgentId::new();
         let job_id = JobId::new();
         let registered = Timestamp::from_unix_millis(1_000);
         let deadline = Timestamp::from_unix_millis(31_000);
         store
-            .register_agent(Agent::new(agent_id, "worker".into(), registered))
+            .register_agent(&Agent::new(agent_id, "worker".into(), registered))
+            .await
             .unwrap();
         store
-            .create_job(Job::new(
+            .insert_pending_job(&Job::new(
                 job_id,
                 JobSpec::new("echo", Vec::new(), None, None).unwrap(),
                 deadline,
             ))
+            .await
             .unwrap();
         let mut tick = super::scheduler_tick_with_clock(
             Scheduler::new(store.clone()),
@@ -1473,23 +1553,36 @@ mod tests {
             move || Ok(deadline),
         );
 
-        tick().unwrap();
+        tick().await.unwrap();
 
         assert_eq!(
-            store.get_agent(agent_id).unwrap().health(),
+            store.get_agent(agent_id).await.unwrap().health(),
             AgentHealth::Unhealthy
         );
-        assert_eq!(store.get_job(job_id).unwrap().status(), JobStatus::Pending);
-        assert!(store.get_allocation_for_job(job_id).unwrap().is_none());
+        assert_eq!(
+            store.get_job(job_id).await.unwrap().status(),
+            JobStatus::Pending
+        );
+        assert!(
+            store
+                .get_allocation_for_job(job_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
-    #[test]
-    fn refreshed_heartbeat_expires_without_blocking_other_work() {
+    #[tokio::test]
+    async fn refreshed_heartbeat_expires_without_blocking_other_work() {
         use crate::domain::AgentHealth;
 
         let config = config();
-        let (store, running_id) = assigned_store();
-        let allocation = store.get_allocation_for_job(running_id).unwrap().unwrap();
+        let (store, running_id) = assigned_store().await;
+        let allocation = store
+            .get_allocation_for_job(running_id)
+            .await
+            .unwrap()
+            .unwrap();
         let agent_id = allocation.agent_id();
         let future_start = Timestamp::from_unix_millis(40_000);
         store
@@ -1501,9 +1594,11 @@ mod tests {
                 future_start,
                 config.assignment_timeout,
             )
+            .await
             .unwrap();
         store
             .update_heartbeat(agent_id, Timestamp::from_unix_millis(2_000))
+            .await
             .unwrap();
 
         let registered_deadline = Timestamp::from_unix_millis(31_000);
@@ -1515,38 +1610,48 @@ mod tests {
             &config,
             move || Ok(times.next().unwrap()),
         );
-        tick().unwrap();
+        tick().await.unwrap();
         assert_eq!(
-            store.get_agent(agent_id).unwrap().health(),
+            store.get_agent(agent_id).await.unwrap().health(),
             AgentHealth::Healthy
         );
         assert_eq!(
-            store.get_job(running_id).unwrap().status(),
+            store.get_job(running_id).await.unwrap().status(),
             JobStatus::Running
         );
 
         let fresh_agent = AgentId::new();
         store
-            .register_agent(Agent::new(fresh_agent, "fresh".into(), registered_deadline))
+            .register_agent(&Agent::new(
+                fresh_agent,
+                "fresh".into(),
+                registered_deadline,
+            ))
+            .await
             .unwrap();
         let pending = JobId::new();
         store
-            .create_job(Job::new(
+            .insert_pending_job(&Job::new(
                 pending,
                 JobSpec::new("echo", Vec::new(), None, None).unwrap(),
                 registered_deadline,
             ))
+            .await
             .unwrap();
-        tick().unwrap();
+        tick().await.unwrap();
 
-        let lost = store.get_job(running_id).unwrap();
+        let lost = store.get_job(running_id).await.unwrap();
         assert_eq!(lost.status(), JobStatus::Lost);
         assert_eq!(lost.finished_at(), Some(future_start));
         assert_eq!(
-            store.get_agent(agent_id).unwrap().health(),
+            store.get_agent(agent_id).await.unwrap().health(),
             AgentHealth::Unhealthy
         );
-        let assignment = store.get_allocation_for_job(pending).unwrap().unwrap();
+        let assignment = store
+            .get_allocation_for_job(pending)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(assignment.agent_id(), fresh_agent);
         assert_eq!(assignment.assigned_at(), refreshed_deadline);
     }
@@ -1558,7 +1663,7 @@ mod tests {
             domain::{AgentAvailability, TerminalResult},
         };
         for code in [Some(0), Some(7), None] {
-            let store = StateStore::default();
+            let store = server_store().await;
             let (address, server_stop, server) =
                 start_test_router_with_timeout(store.clone(), Duration::from_secs(10)).await;
             let (agent_stop, agent_shutdown) = oneshot::channel();
@@ -1575,7 +1680,7 @@ mod tests {
                 },
             ));
             tokio::time::timeout(Duration::from_secs(3), async {
-                while store.list_agents().unwrap().is_empty() {
+                while store.list_agents().await.unwrap().is_empty() {
                     tokio::task::yield_now().await;
                 }
             })
@@ -1600,10 +1705,11 @@ mod tests {
             let job_id: JobId = response["id"].as_str().unwrap().parse().unwrap();
             Scheduler::new(store.clone())
                 .tick(super::current_timestamp().unwrap(), Duration::from_secs(10))
+                .await
                 .unwrap();
             let result = tokio::time::timeout(Duration::from_secs(3), async {
                 loop {
-                    let job = store.get_job(job_id).unwrap();
+                    let job = store.get_job(job_id).await.unwrap();
                     if job.finished_at().is_some() {
                         break job;
                     }
@@ -1637,7 +1743,7 @@ mod tests {
             );
             assert_eq!(job.started_at().is_some(), code.is_some());
             assert_eq!(
-                store.list_agents().unwrap()[0].availability(),
+                store.list_agents().await.unwrap()[0].availability(),
                 AgentAvailability::Idle
             );
         }
@@ -1645,7 +1751,7 @@ mod tests {
     #[tokio::test]
     async fn lifecycle_reporting_shutdown_reaps_active_assignment_and_reports_stop() {
         use crate::{config::AgentConfig, domain::AgentAvailability};
-        let store = StateStore::default();
+        let store = server_store().await;
         let (address, server_stop, server) =
             start_test_router_with_timeout(store.clone(), Duration::from_secs(10)).await;
         let directory = std::env::temp_dir().join(format!("maestro-m67-runtime-{}", JobId::new()));
@@ -1664,7 +1770,7 @@ mod tests {
             },
         ));
         tokio::time::timeout(Duration::from_secs(3), async {
-            while store.list_agents().unwrap().is_empty() {
+            while store.list_agents().await.unwrap().is_empty() {
                 tokio::task::yield_now().await;
             }
         })
@@ -1683,9 +1789,10 @@ mod tests {
         let job_id: JobId = response["id"].as_str().unwrap().parse().unwrap();
         Scheduler::new(store.clone())
             .tick(super::current_timestamp().unwrap(), Duration::from_secs(10))
+            .await
             .unwrap();
         let running = tokio::time::timeout(Duration::from_secs(3), async {
-            while store.get_job(job_id).unwrap().status() != JobStatus::Running
+            while store.get_job(job_id).await.unwrap().status() != JobStatus::Running
                 || !directory.join("ready").exists()
             {
                 tokio::task::yield_now().await;
@@ -1702,9 +1809,12 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
         running.unwrap();
         stopped.unwrap();
-        assert_eq!(store.get_job(job_id).unwrap().status(), JobStatus::Stopped);
         assert_eq!(
-            store.list_agents().unwrap()[0].availability(),
+            store.get_job(job_id).await.unwrap().status(),
+            JobStatus::Stopped
+        );
+        assert_eq!(
+            store.list_agents().await.unwrap()[0].availability(),
             AgentAvailability::Idle
         );
     }

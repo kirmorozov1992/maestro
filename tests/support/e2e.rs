@@ -41,10 +41,29 @@ impl Harness {
         let root = TempDir::new()?;
         let working_dir = root.0.join("work");
         fs::create_dir(&working_dir)?;
+        let (server, address) = Self::launch_server(&root, deadline, args).await?;
+        Ok(Self {
+            agent: None,
+            server,
+            root,
+            working_dir,
+            deadline,
+            address,
+        })
+    }
+
+    async fn launch_server(
+        root: &TempDir,
+        deadline: Instant,
+        args: &[&str],
+    ) -> io::Result<(Process, SocketAddr)> {
         let mut server = Process::spawn(
             &root.0.join("server.log"),
             maestro()
-                .args(["server", "--bind-addr", "127.0.0.1:0"])
+                .arg("server")
+                .arg("--state-db")
+                .arg(root.0.join("state.db"))
+                .args(["--bind-addr", "127.0.0.1:0"])
                 .args(args),
             Some(SERVER_SHUTDOWN),
         )?;
@@ -79,14 +98,7 @@ impl Harness {
             pause_until(deadline).await;
         }
 
-        Ok(Self {
-            agent: None,
-            server,
-            root,
-            working_dir,
-            deadline,
-            address,
-        })
+        Ok((server, address))
     }
 
     pub(super) fn address(&self) -> SocketAddr {
