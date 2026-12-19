@@ -127,7 +127,7 @@ mod tests {
             })
         );
         assert_eq!(job.id(), id);
-        assert_eq!(job.spec().command(), "echo");
+        assert_eq!(job.spec().command(), Some("echo"));
     }
 
     #[test]

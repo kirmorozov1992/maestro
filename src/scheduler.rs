@@ -65,8 +65,16 @@ impl Scheduler {
         self.store
             .expire_assignments(now, assignment_timeout)
             .await?;
-        let Some(job) = self.store.list_pending_jobs().await?.into_iter().next() else {
+        let pending = self.store.list_pending_jobs().await?;
+        if pending.is_empty() {
             return Ok(TickOutcome::NoPendingJobs);
+        }
+        // No agent advertises Docker support yet. Keep FIFO among runnable jobs.
+        let Some(job) = pending
+            .into_iter()
+            .find(|job| job.spec().process_command().is_some())
+        else {
+            return Ok(TickOutcome::NoEligibleAgent);
         };
         let agents = self.store.list_agents().await?;
         let Some(agent_id) = select_agent(&agents) else {

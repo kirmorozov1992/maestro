@@ -246,7 +246,10 @@ async fn spawn_failure_reports_only_finished_without_started() {
     let mut a = assignment(&dir, "exit", 0);
     let missing = dir.0.join("missing").to_str().unwrap().to_owned();
     a.job.spec.command = missing.clone();
-    a.execution.as_mut().unwrap().command = missing;
+    let Some(crate::transport::v1::ExecutionSpec::Legacy(process)) = &mut a.execution else {
+        panic!("expected process fixture")
+    };
+    process.command = missing;
     let mut runner = LifecycleRunner::new(Executor::new(&dir.0).unwrap(), Duration::from_millis(5));
     run(&mut runner, &server.client, a).await;
     runner.shutdown(&server.client).await.unwrap();
@@ -326,12 +329,7 @@ async fn missing_or_inconsistent_execution_never_launches_or_reports() {
         match case {
             0 => a.execution = None,
             1 => a.server_time = None,
-            _ => a
-                .execution
-                .as_mut()
-                .unwrap()
-                .args
-                .push("private-mismatch".into()),
+            _ => a.job.spec.args.push("private-mismatch".into()),
         }
         assert!(
             tokio::time::timeout(Duration::from_millis(20), runner.handle(&server.client, a))
@@ -496,7 +494,7 @@ async fn exited_child_with_held_pipe_keeps_exit_result_when_stop_arrives() {
         .unwrap()
         .into_job_spec()
         .unwrap();
-    let mut holder = tokio::process::Command::new(spec.command())
+    let mut holder = tokio::process::Command::new(spec.command().unwrap())
         .args(spec.args())
         .envs(spec.env().unwrap())
         .stdout(Stdio::piped())

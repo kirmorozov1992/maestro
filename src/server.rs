@@ -215,11 +215,7 @@ async fn create_job(
         Ok(timestamp) => timestamp,
         Err(reason) => return clock_error_response(reason),
     };
-    match state
-        .jobs
-        .submit_job(request.into_submission(), submitted_at)
-        .await
-    {
+    match state.jobs.submit_job(request, submitted_at).await {
         Ok(job) => {
             tracing::info!(
                 event = "job_submitted", job_id = %job.id,
@@ -944,6 +940,37 @@ mod tests {
             .await
             .expect("server task should finish")
             .expect("server should stop cleanly");
+    }
+
+    #[tokio::test]
+    async fn rejects_mixed_or_invalid_container_submissions_before_enqueue() {
+        let store = server_store().await;
+        let (address, shutdown, server) = start_test_router(store.clone()).await;
+        for (payload, status) in [
+            (
+                r#"{"command":"echo","execution":{"type":"container","image":"demo"}}"#,
+                422,
+            ),
+            (
+                r#"{"execution":{"type":"container","image":"demo","env":{"KEY":"secret-value","KEY":"two"}}}"#,
+                422,
+            ),
+            (
+                r#"{"execution":{"type":"container","image":"demo","privileged":true}}"#,
+                422,
+            ),
+            (
+                r#"{"execution":{"type":"container","image":"demo","args":["secret-value"]}}"#,
+                400,
+            ),
+        ] {
+            let response = http_request(address, "POST", "/v1/jobs", payload).await;
+            assert_eq!(response_status(&response), status);
+            assert!(!response.contains("secret-value"));
+        }
+        assert!(store.list_pending_jobs().await.unwrap().is_empty());
+        shutdown.send(()).unwrap();
+        server.await.unwrap().unwrap();
     }
 
     #[tokio::test]

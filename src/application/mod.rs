@@ -16,4 +16,4 @@ pub(crate) use error::map_storage_error;
     )
 )]
 pub(crate) use jobs::StopRequest;
-pub(crate) use jobs::{JobDetails, JobSubmission, JobsService, StopOutcome};
+pub(crate) use jobs::{JobDetails, JobsService, StopOutcome};

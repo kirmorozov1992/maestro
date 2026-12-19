@@ -338,6 +338,10 @@ fn print_job_status(response: &transport::v1::JobResponse) {
     let job = &response.job;
     println!("job_id: {}", job.id);
     println!("status: {}", job_status_label(job.status));
+    if let Some(execution) = &job.spec.execution {
+        println!("execution: container");
+        println!("image: {}", execution.image());
+    }
     println!("submitted_at_ms: {}", job.submitted_at.as_unix_millis());
     println!("updated_at_ms: {}", job.updated_at.as_unix_millis());
     print_timestamp("started_at_ms", job.started_at);
@@ -427,7 +431,7 @@ fn submit_request(
         }
     };
 
-    Ok(transport::v1::CreateJobRequest::from(&spec))
+    Ok(spec.into_input())
 }
 
 #[derive(Debug)]

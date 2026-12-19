@@ -260,3 +260,37 @@ async fn jobs_receive_distinct_sequential_allocations() {
     assert_ne!(first["allocation"]["id"], second["allocation"]["id"]);
     assert!(harness.working_dir().join("second.started").is_file());
 }
+
+#[tokio::test]
+async fn container_spec_stays_pending_without_blocking_a_process_agent() {
+    let mut harness = Harness::start(TEST_TIMEOUT).await.unwrap();
+    let path = harness.working_dir().join("container.json");
+    let spec =
+        json!({"execution":{"type":"container","image":"demo:v1","env":{"TOKEN":"private-value"}}});
+    std::fs::write(&path, spec.to_string()).unwrap();
+    let submitted = harness
+        .cli_json(&["submit", "--json", "--spec", path.to_str().unwrap()])
+        .await
+        .unwrap();
+    let id = submitted["job_id"].as_str().unwrap();
+    let agent = harness.start_agent().await.unwrap();
+    let process = submit_fixture(&mut harness, "process-after-container", "success").await;
+    let terminal = harness
+        .wait_for_status(&process, "succeeded")
+        .await
+        .unwrap();
+    assert_eq!(terminal["allocation"]["agent_id"], agent.to_string());
+    let pending = harness.status(id).await.unwrap();
+    assert_eq!(pending["status"], "pending");
+    assert!(pending["allocation"].is_null());
+    assert_eq!(
+        pending["spec"],
+        json!({"execution":{"type":"container","image":"demo:v1"},"command":"","args":[],"working_dir":null,"env_keys":["TOKEN"]})
+    );
+    let list = harness.cli_json(&["status", "--json"]).await.unwrap();
+    assert_eq!(list["items"].as_array().unwrap().len(), 2);
+    assert!(!list.to_string().contains("private-value"));
+    let stopped = harness.cli_json(&["stop", "--json", id]).await.unwrap();
+    assert_eq!(stopped["job"]["status"], "stopped");
+    assert!(!stopped.to_string().contains("private-value"));
+}

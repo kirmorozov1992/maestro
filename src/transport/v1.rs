@@ -1,50 +1,16 @@
+pub(crate) use crate::domain::JobSpecInput as CreateJobRequest;
 use crate::{
-    application::{AgentAssignment, JobSubmission, StopOutcome},
+    application::{AgentAssignment, StopOutcome},
     domain::{
         AgentAvailability as DomainAgentAvailability, AgentHealth as DomainAgentHealth, AgentId,
         AgentSnapshot, AllocationId, AllocationSnapshot,
         AllocationStatus as DomainAllocationStatus, ApplyOutcome, JobEvent, JobId, JobSnapshot,
-        JobSpec, JobSpecError, JobStatus as DomainJobStatus, ProcessResult, StopReason,
-        TerminalResult, Timestamp, deserialize_environment,
+        JobSpec, JobSpecError, JobSpecInput, JobStatus as DomainJobStatus, ProcessInput,
+        ProcessResult, StopReason, TerminalResult, Timestamp,
     },
     error::AppError,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
-
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct CreateJobRequest {
-    pub(crate) command: String,
-    #[serde(default)]
-    pub(crate) args: Vec<String>,
-    #[serde(default, deserialize_with = "deserialize_environment")]
-    pub(crate) env: Option<BTreeMap<String, String>>,
-    pub(crate) working_dir: Option<String>,
-}
-
-impl CreateJobRequest {
-    pub(crate) fn into_submission(self) -> JobSubmission {
-        JobSubmission {
-            command: self.command,
-            args: self.args,
-            env: self.env,
-            working_dir: self.working_dir,
-        }
-    }
-}
-
-impl From<&JobSpec> for CreateJobRequest {
-    fn from(spec: &JobSpec) -> Self {
-        Self {
-            command: spec.command().to_owned(),
-            args: spec.args().to_vec(),
-            env: spec.env().cloned(),
-            working_dir: spec.working_dir().map(str::to_owned),
-        }
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RegisterAgentRequest {
@@ -242,7 +208,21 @@ impl From<TerminalResult> for TerminalResultV1 {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum ExecutionSummary {
+    Container { image: String },
+}
+impl ExecutionSummary {
+    pub(crate) fn image(&self) -> &str {
+        match self {
+            Self::Container { image } => image,
+        }
+    }
+}
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct JobSpecResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) execution: Option<ExecutionSummary>,
     pub(crate) command: String,
     pub(crate) args: Vec<String>,
     pub(crate) env_keys: Option<Vec<String>>,
@@ -252,7 +232,11 @@ pub(crate) struct JobSpecResponse {
 impl From<&JobSpec> for JobSpecResponse {
     fn from(spec: &JobSpec) -> Self {
         Self {
-            command: spec.command().to_owned(),
+            execution: spec.image().map(|image| ExecutionSummary::Container {
+                image: image.to_owned(),
+            }),
+            // Older v1 status clients require a string even for the image default CMD.
+            command: spec.command().unwrap_or_default().to_owned(),
             args: spec.args().to_vec(),
             env_keys: spec
                 .env()
@@ -377,27 +361,24 @@ impl From<crate::state::StopCommand> for StopCommandResponse {
 
 /// Sensitive execution data is transported only to the assigned worker.
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ExecutionSpec {
-    pub(crate) command: String,
-    pub(crate) args: Vec<String>,
-    #[serde(default, deserialize_with = "deserialize_environment")]
-    pub(crate) env: Option<BTreeMap<String, String>>,
-    pub(crate) working_dir: Option<String>,
+#[serde(untagged)]
+pub(crate) enum ExecutionSpec {
+    Legacy(ProcessInput),
+    Tagged(crate::domain::ExecutionSpec),
 }
-
 impl std::fmt::Debug for ExecutionSpec {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ExecutionSpec").finish_non_exhaustive()
     }
 }
-
 impl ExecutionSpec {
     pub(crate) fn into_job_spec(self) -> Result<JobSpec, JobSpecError> {
-        JobSpec::new(self.command, self.args, self.env, self.working_dir)
+        match self {
+            Self::Legacy(p) => JobSpec::from_legacy_process(p),
+            Self::Tagged(execution) => JobSpecInput::Tagged { execution }.into_job_spec(),
+        }
     }
 }
-
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct AssignmentResponse {
     pub(crate) job: JobDataResponse,
@@ -414,11 +395,9 @@ impl AssignmentResponse {
         Self {
             job: JobDataResponse::from(&assignment.job),
             allocation: AllocationResponse::from(&assignment.allocation),
-            execution: Some(ExecutionSpec {
-                command: spec.command().to_owned(),
-                args: spec.args().to_vec(),
-                env: spec.env().cloned(),
-                working_dir: spec.working_dir().map(str::to_owned),
+            execution: Some(match spec.execution() {
+                crate::domain::ExecutionSpec::Process(p) => ExecutionSpec::Legacy(p.clone()),
+                execution => ExecutionSpec::Tagged(execution.clone()),
             }),
             server_time: Some(server_time),
         }
@@ -512,6 +491,7 @@ pub(crate) struct FieldError {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum FieldNameV1 {
+    Execution,
     Command,
     Args,
     Env,
@@ -521,6 +501,7 @@ pub(crate) enum FieldNameV1 {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum FieldErrorCodeV1 {
+    InvalidExecution,
     EmptyCommand,
     EmptyWorkingDirectory,
     CommandTooLong,
@@ -532,6 +513,9 @@ pub(crate) enum FieldErrorCodeV1 {
 impl From<JobSpecError> for FieldError {
     fn from(error: JobSpecError) -> Self {
         let (field, code) = match error {
+            JobSpecError::InvalidExecution => {
+                (FieldNameV1::Execution, FieldErrorCodeV1::InvalidExecution)
+            }
             JobSpecError::EmptyCommand => (FieldNameV1::Command, FieldErrorCodeV1::EmptyCommand),
             JobSpecError::EmptyWorkingDirectory => (
                 FieldNameV1::WorkingDir,
@@ -587,7 +571,7 @@ mod tests {
         JobResponse, JobStatusV1, RegisterAgentRequest, StopJobResponse, StopReasonV1,
     };
     use crate::{
-        application::{AgentAssignment, JobSubmission, StopOutcome, StopRequest},
+        application::{AgentAssignment, StopOutcome, StopRequest},
         domain::{
             Agent, AgentId, AgentSnapshot, Allocation, AllocationId, AllocationSnapshot,
             ApplyOutcome, Job, JobEvent, JobId, JobSnapshot, JobSpec, JobSpecError, ProcessResult,
@@ -617,17 +601,11 @@ mod tests {
         }))
         .unwrap();
 
-        assert_eq!(request.command, "echo");
-        assert!(request.args.is_empty());
-        assert_eq!(request.env, None);
-        assert_eq!(request.working_dir, None);
-
-        let submission: JobSubmission = request.into_submission();
-        assert_eq!(submission.command, "echo");
-        assert!(submission.args.is_empty());
-        assert_eq!(submission.env, None);
-        assert_eq!(submission.working_dir, None);
-
+        let spec = request.into_job_spec().unwrap();
+        assert_eq!(spec.command(), Some("echo"));
+        assert!(spec.args().is_empty());
+        assert_eq!(spec.env(), None);
+        assert_eq!(spec.working_dir(), None);
         assert!(serde_json::from_value::<CreateJobRequest>(json!({})).is_err());
         assert!(
             serde_json::from_value::<CreateJobRequest>(json!({
@@ -664,15 +642,19 @@ mod tests {
             "working_dir": null
         }))
         .unwrap();
-        assert_eq!(absent.env, None);
-        assert_eq!(absent.working_dir, None);
+        let absent = absent.into_job_spec().unwrap();
+        assert_eq!(absent.env(), None);
+        assert_eq!(absent.working_dir(), None);
 
         let empty_env: CreateJobRequest = serde_json::from_value(json!({
             "command": "echo",
             "env": {}
         }))
         .unwrap();
-        assert_eq!(empty_env.env, Some(BTreeMap::new()));
+        assert_eq!(
+            empty_env.into_job_spec().unwrap().env(),
+            Some(&BTreeMap::new())
+        );
     }
 
     #[test]
@@ -1001,7 +983,48 @@ mod tests {
 mod lifecycle_reporting_tests {
     use super::*;
     use crate::domain::{Allocation, Job};
+    use std::collections::BTreeMap;
     use std::num::NonZeroU32;
+
+    #[test]
+    fn container_assignment_is_tagged_and_status_is_backward_readable_and_redacted() {
+        let execution = serde_json::json!({
+            "type":"container","image":"registry.test/app:v1","command":"run",
+            "args":["two words"],"env":{"TOKEN":"private-value"},"working_dir":"/app"
+        });
+        let spec: JobSpec =
+            serde_json::from_value(serde_json::json!({"execution":execution})).unwrap();
+        let job = Job::new(JobId::new(), spec, Timestamp::from_unix_millis(10));
+        let allocation = Allocation::new(
+            AllocationId::new(),
+            job.id(),
+            AgentId::new(),
+            NonZeroU32::MIN,
+            Timestamp::from_unix_millis(11),
+        );
+        let response = AssignmentResponse::new(
+            &AgentAssignment {
+                job: JobSnapshot::from(&job),
+                allocation: AllocationSnapshot::from(&allocation),
+            },
+            Timestamp::from_unix_millis(12),
+        );
+        let wire = serde_json::to_value(&response).unwrap();
+        assert_eq!(wire["execution"], execution);
+        assert_eq!(
+            wire["job"]["spec"],
+            serde_json::json!({
+                "execution":{"type":"container","image":"registry.test/app:v1"},
+                "command":"run","args":["two words"],"env_keys":["TOKEN"],"working_dir":"/app"
+            })
+        );
+        assert!(!format!("{response:?}").contains("private-value"));
+        let decoded: AssignmentResponse = serde_json::from_value(wire).unwrap();
+        assert_eq!(
+            decoded.execution.unwrap().into_job_spec().unwrap(),
+            *job.spec()
+        );
+    }
 
     #[test]
     fn assignment_has_full_execution_spec_but_debug_and_job_projection_hide_env_values() {

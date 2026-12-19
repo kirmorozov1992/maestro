@@ -1,22 +1,13 @@
 use super::{error::map_store_error, map_storage_error};
+use crate::domain::JobSpecInput as JobSubmission;
 use crate::{
     domain::{
         AgentId, Allocation, AllocationId, AllocationSnapshot, ApplyOutcome, Job, JobEvent, JobId,
-        JobSnapshot, JobSpec, JobSpecError, JobStatus, StopReason, Timestamp,
+        JobSnapshot, JobSpecError, JobStatus, StopReason, Timestamp,
     },
     error::AppError,
     state::{StateStore, error::StateStoreError},
 };
-use std::collections::BTreeMap;
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct JobSubmission {
-    pub(crate) command: String,
-    pub(crate) args: Vec<String>,
-    pub(crate) env: Option<BTreeMap<String, String>>,
-    pub(crate) working_dir: Option<String>,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct JobDetails {
     pub(crate) job: JobSnapshot,
@@ -51,13 +42,7 @@ impl JobsService {
         submission: JobSubmission,
         submitted_at: Timestamp,
     ) -> Result<JobSnapshot, AppError> {
-        let spec = JobSpec::new(
-            submission.command,
-            submission.args,
-            submission.env,
-            submission.working_dir,
-        )
-        .map_err(map_job_spec_error)?;
+        let spec = submission.into_job_spec().map_err(map_job_spec_error)?;
         let job = Job::new(JobId::new(), spec, submitted_at);
         let snapshot = JobSnapshot::from(&job);
         self.store
@@ -221,18 +206,18 @@ mod tests {
     }
 
     fn submission(command: &str) -> JobSubmission {
-        JobSubmission {
+        JobSubmission::Legacy(crate::domain::ProcessInput {
             command: command.into(),
             args: vec!["hello".into()],
             env: None,
             working_dir: None,
-        }
+        })
     }
 
     #[tokio::test]
     async fn rejects_oversized_environment_without_mutating_store() {
         let service = service().await;
-        let request = JobSubmission {
+        let request = JobSubmission::Legacy(crate::domain::ProcessInput {
             command: "echo".into(),
             args: Vec::new(),
             env: Some(BTreeMap::from([(
@@ -240,7 +225,7 @@ mod tests {
                 "x".repeat(MAX_ENVIRONMENT_BYTES),
             )])),
             working_dir: None,
-        };
+        });
 
         let error = service
             .submit_job(request, Timestamp::from_unix_millis(100))
@@ -277,7 +262,7 @@ mod tests {
         assert_eq!(snapshot.status, JobStatus::Pending);
         assert_eq!(snapshot.submitted_at, submitted_at);
         assert_eq!(snapshot.updated_at, submitted_at);
-        assert_eq!(snapshot.spec.command(), "echo");
+        assert_eq!(snapshot.spec.command(), Some("echo"));
         assert_eq!(snapshot.spec.args(), &["hello"]);
         assert_eq!(service.get_job_status(snapshot.id).await.unwrap(), snapshot);
     }

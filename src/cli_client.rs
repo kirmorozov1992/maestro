@@ -376,12 +376,9 @@ mod tests {
     }
 
     fn create_request() -> CreateJobRequest {
-        CreateJobRequest {
-            command: "echo".into(),
-            args: vec!["hello".into()],
-            env: None,
-            working_dir: None,
-        }
+        crate::domain::JobSpec::new("echo", vec!["hello".into()], None, None)
+            .unwrap()
+            .into_input()
     }
 
     #[tokio::test]

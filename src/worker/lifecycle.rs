@@ -232,9 +232,9 @@ impl AssignmentHandler for LifecycleRunner {
             .execution
             .take()
             .and_then(|data| data.into_job_spec().ok());
-        let valid = spec
-            .as_ref()
-            .is_some_and(|spec| JobSpecResponse::from(spec) == assignment.job.spec);
+        let valid = spec.as_ref().is_some_and(|spec| {
+            spec.process_command().is_some() && JobSpecResponse::from(spec) == assignment.job.spec
+        });
         let Some(server_time) = assignment.server_time.filter(|_| valid) else {
             tracing::warn!(event="agent_assignment_execution_rejected", job_id=%assignment.job.id,
                 allocation_id=%assignment.allocation.id, agent_id=%assignment.allocation.agent_id);

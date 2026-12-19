@@ -9,13 +9,94 @@ pub const MAX_ARGUMENTS_BYTES: usize = 64 * 1024;
 pub const MAX_ENVIRONMENT_BYTES: usize = 64 * 1024;
 pub const MAX_WORKING_DIR_BYTES: usize = 4 * 1024;
 
-/// A user-provided command and its inputs, separate from job runtime state.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct JobSpec {
-    command: String,
-    args: Vec<String>,
-    env: Option<BTreeMap<String, String>>,
-    working_dir: Option<String>,
+const MAX_IMAGE_BYTES: usize = 255;
+
+/// Raw input. A validated JobSpec is required before a job enters the queue.
+#[derive(Clone, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProcessInput {
+    pub(crate) command: String,
+    #[serde(default)]
+    pub(crate) args: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_environment")]
+    pub(crate) env: Option<BTreeMap<String, String>>,
+    pub(crate) working_dir: Option<String>,
+}
+
+#[derive(Clone, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum ExecutionSpec {
+    Process(ProcessInput),
+    Container {
+        image: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        command: Option<String>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "provided_args"
+        )]
+        args: Option<Vec<String>>,
+        #[serde(default, deserialize_with = "deserialize_environment")]
+        env: Option<BTreeMap<String, String>>,
+        working_dir: Option<String>,
+    },
+}
+
+#[derive(Clone, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(crate) enum JobSpecInput {
+    Legacy(ProcessInput),
+    Tagged { execution: ExecutionSpec },
+}
+
+fn provided_args<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    Vec::deserialize(deserializer).map(Some)
+}
+
+impl fmt::Debug for JobSpecInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JobSpecInput").finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for ExecutionSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExecutionSpec").finish_non_exhaustive()
+    }
+}
+
+impl JobSpecInput {
+    pub(crate) fn into_job_spec(self) -> Result<JobSpec, JobSpecError> {
+        let execution = match self {
+            Self::Legacy(process) => ExecutionSpec::Process(process),
+            Self::Tagged { execution } => execution,
+        };
+        let spec = JobSpec(execution);
+        spec.validate_strings()?;
+        spec.validate()?;
+        Ok(spec)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct JobSpec(ExecutionSpec);
+
+impl Serialize for JobSpec {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // Keep the exact legacy process shape for old snapshots and API clients.
+        match &self.0 {
+            ExecutionSpec::Process(process) => process.serialize(serializer),
+            execution @ ExecutionSpec::Container { .. } => {
+                use serde::ser::SerializeStruct;
+                let mut state = serializer.serialize_struct("JobSpec", 1)?;
+                state.serialize_field("execution", execution)?;
+                state.end()
+            }
+        }
+    }
 }
 
 impl JobSpec {
@@ -25,45 +106,130 @@ impl JobSpec {
         env: Option<BTreeMap<String, String>>,
         working_dir: Option<String>,
     ) -> Result<Self, JobSpecError> {
-        let spec = Self {
+        JobSpecInput::Legacy(ProcessInput {
             command: command.into(),
             args,
             env,
             working_dir,
-        };
+        })
+        .into_job_spec()
+    }
+
+    // Version 1 permitted process strings that only the executor checked.
+    // Keep historical rows readable without accepting them on new submissions.
+    pub(crate) fn from_legacy_process(process: ProcessInput) -> Result<Self, JobSpecError> {
+        let spec = Self(ExecutionSpec::Process(process));
         spec.validate()?;
         Ok(spec)
     }
 
-    pub fn command(&self) -> &str {
-        &self.command
+    pub(crate) fn into_input(self) -> JobSpecInput {
+        match self.0 {
+            ExecutionSpec::Process(p) => JobSpecInput::Legacy(p),
+            execution => JobSpecInput::Tagged { execution },
+        }
+    }
+
+    pub(crate) fn execution(&self) -> &ExecutionSpec {
+        &self.0
+    }
+
+    pub(crate) fn process_command(&self) -> Option<&str> {
+        match &self.0 {
+            ExecutionSpec::Process(process) => Some(&process.command),
+            ExecutionSpec::Container { .. } => None,
+        }
+    }
+
+    pub fn image(&self) -> Option<&str> {
+        match &self.0 {
+            ExecutionSpec::Container { image, .. } => Some(image),
+            ExecutionSpec::Process(_) => None,
+        }
+    }
+
+    pub fn command(&self) -> Option<&str> {
+        match &self.0 {
+            ExecutionSpec::Container { command, .. } => command.as_deref(),
+            ExecutionSpec::Process(p) => Some(&p.command),
+        }
     }
 
     pub fn args(&self) -> &[String] {
-        &self.args
+        match &self.0 {
+            ExecutionSpec::Container { args, .. } => args.as_deref().unwrap_or_default(),
+            ExecutionSpec::Process(p) => &p.args,
+        }
     }
 
     pub fn env(&self) -> Option<&BTreeMap<String, String>> {
-        self.env.as_ref()
+        match &self.0 {
+            ExecutionSpec::Container { env, .. } => env.as_ref(),
+            ExecutionSpec::Process(p) => p.env.as_ref(),
+        }
     }
 
     pub fn working_dir(&self) -> Option<&str> {
-        self.working_dir.as_deref()
+        match &self.0 {
+            ExecutionSpec::Container { working_dir, .. } => working_dir.as_deref(),
+            ExecutionSpec::Process(p) => p.working_dir.as_deref(),
+        }
+    }
+
+    fn validate_strings(&self) -> Result<(), JobSpecError> {
+        if self.command().is_some_and(|c| c.contains('\0'))
+            || self.args().iter().any(|a| a.contains('\0'))
+            || self.working_dir().is_some_and(|d| d.contains('\0'))
+            || self.env().is_some_and(|env| {
+                env.iter().any(|(key, value)| {
+                    key.is_empty() || key.contains(['=', '\0']) || value.contains('\0')
+                })
+            })
+        {
+            return Err(JobSpecError::InvalidExecution);
+        }
+        Ok(())
     }
 
     fn validate(&self) -> Result<(), JobSpecError> {
-        if self.command.trim().is_empty() {
+        if let ExecutionSpec::Container {
+            image,
+            command,
+            args,
+            ..
+        } = &self.0
+        {
+            let valid_image = image.len() <= MAX_IMAGE_BYTES
+                && image
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_alphanumeric)
+                && image
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-/:@".contains(&c))
+                && !image.contains("//")
+                && !image.ends_with(['/', ':', '@']);
+            if !valid_image
+                || (command.is_none() && args.is_some())
+                || self.working_dir().is_some_and(|dir| !dir.starts_with('/'))
+            {
+                return Err(JobSpecError::InvalidExecution);
+            }
+        }
+        if self
+            .command()
+            .is_some_and(|command| command.trim().is_empty())
+        {
             return Err(JobSpecError::EmptyCommand);
         }
         if self
-            .working_dir
-            .as_deref()
+            .working_dir()
             .is_some_and(|working_dir| working_dir.trim().is_empty())
         {
             return Err(JobSpecError::EmptyWorkingDirectory);
         }
         ensure_within_limit(
-            self.command.len(),
+            self.command().map_or(0, str::len),
             MAX_COMMAND_BYTES,
             |actual_bytes, max_bytes| JobSpecError::CommandTooLong {
                 actual_bytes,
@@ -73,7 +239,7 @@ impl JobSpec {
 
         // Count one separator byte per argument so empty arguments also consume budget.
         let arguments_bytes = self
-            .args
+            .args()
             .iter()
             .map(|argument| argument.len().saturating_add(1))
             .fold(0usize, usize::saturating_add);
@@ -86,7 +252,7 @@ impl JobSpec {
             },
         )?;
 
-        if let Some(env) = &self.env {
+        if let Some(env) = self.env() {
             // Count two separator bytes per pair in addition to key and value bytes.
             let environment_bytes = env
                 .iter()
@@ -102,7 +268,7 @@ impl JobSpec {
             )?;
         }
 
-        if let Some(working_dir) = &self.working_dir {
+        if let Some(working_dir) = self.working_dir() {
             ensure_within_limit(
                 working_dir.len(),
                 MAX_WORKING_DIR_BYTES,
@@ -122,26 +288,15 @@ impl<'de> Deserialize<'de> for JobSpec {
     where
         D: Deserializer<'de>,
     {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct JobSpecInput {
-            command: String,
-            #[serde(default)]
-            args: Vec<String>,
-            #[serde(default, deserialize_with = "deserialize_environment")]
-            env: Option<BTreeMap<String, String>>,
-            #[serde(default)]
-            working_dir: Option<String>,
-        }
-
-        let input = JobSpecInput::deserialize(deserializer)?;
-        Self::new(input.command, input.args, input.env, input.working_dir)
+        JobSpecInput::deserialize(deserializer)?
+            .into_job_spec()
             .map_err(de::Error::custom)
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JobSpecError {
+    InvalidExecution,
     EmptyCommand,
     EmptyWorkingDirectory,
     CommandTooLong {
@@ -165,6 +320,7 @@ pub enum JobSpecError {
 impl JobSpecError {
     pub const fn code(&self) -> &'static str {
         match self {
+            Self::InvalidExecution => "invalid_execution",
             Self::EmptyCommand => "empty_command",
             Self::EmptyWorkingDirectory => "empty_working_directory",
             Self::CommandTooLong { .. } => "command_too_long",
@@ -178,6 +334,7 @@ impl JobSpecError {
 impl fmt::Display for JobSpecError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidExecution => formatter.write_str("invalid execution specification"),
             Self::EmptyCommand => formatter.write_str("command must not be empty"),
             Self::EmptyWorkingDirectory => {
                 formatter.write_str("working directory must not be empty")
@@ -262,7 +419,7 @@ impl<'de> Deserialize<'de> for UniqueEnvironment {
     }
 }
 
-pub(crate) fn deserialize_environment<'de, D>(
+fn deserialize_environment<'de, D>(
     deserializer: D,
 ) -> Result<Option<BTreeMap<String, String>>, D::Error>
 where
@@ -290,7 +447,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(spec.command(), "program");
+        assert_eq!(spec.command(), Some("program"));
         assert_eq!(spec.args(), ["first", "second"]);
         assert_eq!(spec.env().unwrap().get("MODE").unwrap(), "fast");
         assert_eq!(spec.working_dir(), Some("/work"));
@@ -385,7 +542,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(spec.command(), "program; $HOME");
+        assert_eq!(spec.command(), Some("program; $HOME"));
         assert_eq!(spec.args(), ["$(touch marker)", "two words"]);
     }
 
@@ -498,6 +655,75 @@ mod tests {
         ];
         for (result, expected) in one_byte_over_limit {
             assert_eq!(result.unwrap_err(), expected);
+        }
+    }
+
+    #[test]
+    fn tagged_process_normalizes_to_legacy_and_image_defaults_survive_roundtrip() {
+        let process: JobSpec =
+            serde_json::from_str(r#"{"execution":{"type":"process","command":"echo"}}"#).unwrap();
+        assert_eq!(process, JobSpec::new("echo", vec![], None, None).unwrap());
+        assert_eq!(
+            serde_json::to_value(process).unwrap(),
+            serde_json::json!({"command":"echo","args":[],"env":null,"working_dir":null})
+        );
+        let container: JobSpec = serde_json::from_str(
+            r#"{"execution":{"type":"container","image":"localhost:5000/demo:v1"}}"#,
+        )
+        .unwrap();
+        assert_eq!(container.command(), None);
+        assert_eq!(container.process_command(), None);
+        assert!(container.env().is_none());
+        let wire = serde_json::to_value(&container).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({"execution":{"type":"container","image":"localhost:5000/demo:v1","env":null,"working_dir":null}})
+        );
+        assert_eq!(serde_json::from_value::<JobSpec>(wire).unwrap(), container);
+    }
+
+    #[test]
+    fn invalid_or_ambiguous_execution_cannot_enter_the_queue() {
+        use serde_json::json;
+        let base = json!({"type":"container","image":"test:v1"});
+        for extra in [
+            json!({"image":" "}),
+            json!({"image":"x".repeat(super::MAX_IMAGE_BYTES+1)}),
+            json!({"image":"x;echo"}),
+            json!({"image":"https://host/x"}),
+            json!({"command":" "}),
+            json!({"args":[]}),
+            json!({"args":["x"]}),
+            json!({"command":"echo","args":["a\0b"]}),
+            json!({"command":"echo","args":["x".repeat(MAX_ARGUMENTS_BYTES)]}),
+            json!({"working_dir":"relative"}),
+            json!({"working_dir":"/a\0b"}),
+            json!({"env":{"":"bad"}}),
+            json!({"env":{"A=B":"bad"}}),
+            json!({"env":{"X":"a\0b"}}),
+            json!({"env":{"X":"a".repeat(MAX_ENVIRONMENT_BYTES)}}),
+            json!({"privileged":true}),
+            json!({"type":"unknown"}),
+        ] {
+            let mut execution = base.clone();
+            execution
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            assert!(serde_json::from_value::<JobSpec>(json!({"execution":execution})).is_err());
+        }
+        for flat in ["command", "args", "env", "working_dir"] {
+            assert!(
+                serde_json::from_value::<JobSpec>(json!({"execution":base, (flat):null})).is_err()
+            );
+        }
+        for bad in [
+            r#"{"execution":{"type":"container","image":"test","env":{"A":"one","\u0041":"two"}}}"#,
+            r#"{"execution":{"type":"process","command":"x","image":"test"}}"#,
+            r#"{"command":"echo","execution":{"type":"container","image":"test"}}"#,
+            r#"{"command":"echo","execution":{"type":"process","command":"x"}}"#,
+        ] {
+            assert!(serde_json::from_str::<JobSpec>(bad).is_err(), "{bad}");
         }
     }
 }

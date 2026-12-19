@@ -119,13 +119,13 @@ impl Executor {
 
     /// Must be called inside a Tokio runtime with I/O and time drivers enabled.
     pub(crate) fn spawn(&self, spec: &JobSpec) -> Result<RunningProcess, ExecutorError> {
-        validate_process_input(spec)?;
+        let process_command = validate_process_input(spec)?;
         let working_directory =
             resolve_job_working_directory(&self.agent_root, spec.working_dir().map(Path::new))
                 .map_err(ExecutorError::WorkingDirectory)?;
         Handle::try_current().map_err(ExecutorError::RuntimeUnavailable)?;
 
-        let program = Path::new(spec.command());
+        let program = Path::new(process_command);
         // Relative executable paths with a directory are anchored explicitly to
         // the job cwd. Bare names retain the platform's normal PATH lookup.
         let program = if !program.is_absolute()
@@ -161,8 +161,11 @@ impl Executor {
     }
 }
 
-fn validate_process_input(spec: &JobSpec) -> Result<(), ExecutorError> {
-    if spec.command().contains('\0') {
+fn validate_process_input(spec: &JobSpec) -> Result<&str, ExecutorError> {
+    let command = spec
+        .process_command()
+        .ok_or(ExecutorError::InvalidCommand)?;
+    if command.contains('\0') {
         return Err(ExecutorError::InvalidCommand);
     }
     if spec.args().iter().any(|argument| argument.contains('\0')) {
@@ -175,7 +178,7 @@ fn validate_process_input(spec: &JobSpec) -> Result<(), ExecutorError> {
     }) {
         return Err(ExecutorError::InvalidEnvironment);
     }
-    Ok(())
+    Ok(command)
 }
 
 /// The caller must await completion or explicit cleanup before dropping this
@@ -645,8 +648,38 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_environment_without_exposing_keys_or_values() {
+    fn container_override_never_becomes_a_host_process() {
         let root = TestRoot::new();
+        let spec: JobSpec = serde_json::from_str(
+            r#"{"execution":{"type":"container","image":"demo","command":"echo"}}"#,
+        )
+        .unwrap();
+        let error = Executor::new(&root.0).unwrap().spawn(&spec).unwrap_err();
+        assert_eq!(error.code(), "invalid_process_command");
+    }
+
+    #[test]
+    fn legacy_process_rows_still_get_executor_validation() {
+        let root = TestRoot::new();
+        for (raw, code) in [
+            (r#"{"command":"bad\u0000cmd"}"#, "invalid_process_command"),
+            (
+                r#"{"command":"test","args":["bad\u0000arg"]}"#,
+                "invalid_process_argument",
+            ),
+            (
+                r#"{"command":"test","env":{"A=B":"private"}}"#,
+                "invalid_process_environment",
+            ),
+        ] {
+            let spec = JobSpec::from_legacy_process(serde_json::from_str(raw).unwrap()).unwrap();
+            let error = Executor::new(&root.0).unwrap().spawn(&spec).unwrap_err();
+            assert_eq!(error.code(), code);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_environment_without_exposing_keys_or_values() {
         for (key, value) in [
             ("", "private-value"),
             ("private=key", "value"),
@@ -654,32 +687,20 @@ mod tests {
             ("KEY", "private\0value"),
         ] {
             let env = BTreeMap::from([(key.to_owned(), value.to_owned())]);
-            let spec = JobSpec::new(executable(), vec![], Some(env), None).unwrap();
-            let error = Executor::new(&root.0).unwrap().spawn(&spec).unwrap_err();
-            assert_eq!(error.code(), "invalid_process_environment");
+            let error = JobSpec::new(executable(), vec![], Some(env), None).unwrap_err();
+            assert_eq!(error.code(), "invalid_execution");
             assert!(!format!("{error} {error:?}").contains("private"));
         }
     }
 
     #[test]
     fn rejects_nul_command_and_argument_before_spawning() {
-        let root = TestRoot::new();
-        let executor = Executor::new(&root.0).unwrap();
-        for (command, args, code) in [
-            (
-                "private\0command".to_owned(),
-                vec![],
-                "invalid_process_command",
-            ),
-            (
-                executable(),
-                vec!["private\0argument".to_owned()],
-                "invalid_process_argument",
-            ),
+        for (command, args) in [
+            ("private\0command".to_owned(), vec![]),
+            (executable(), vec!["private\0argument".to_owned()]),
         ] {
-            let spec = JobSpec::new(command, args, None, None).unwrap();
-            let error = executor.spawn(&spec).unwrap_err();
-            assert_eq!(error.code(), code);
+            let error = JobSpec::new(command, args, None, None).unwrap_err();
+            assert_eq!(error.code(), "invalid_execution");
             assert!(!format!("{error} {error:?}").contains("private"));
         }
     }

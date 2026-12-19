@@ -14,7 +14,15 @@ use sqlx::{
 };
 use std::{num::NonZeroU32, path::Path, str::FromStr, time::Duration};
 
-const SPEC_VERSION: i64 = 1;
+const PROCESS_VERSION: i64 = 1;
+const CONTAINER_VERSION: i64 = 2;
+fn spec_version(spec: &JobSpec) -> i64 {
+    if spec.image().is_some() {
+        CONTAINER_VERSION
+    } else {
+        PROCESS_VERSION
+    }
+}
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 const JOB_FIELDS: &str = "id, spec_version, spec_json, status, submitted_at_ms, updated_at_ms, started_at_ms, finished_at_ms, terminal_result_json, terminal_allocation_id, terminal_agent_id";
@@ -153,7 +161,7 @@ impl SqliteStateStore {
              VALUES (?, ?, ?, 'pending', ?, ?)",
         )
         .bind(job.id().to_string())
-        .bind(SPEC_VERSION)
+        .bind(spec_version(job.spec()))
         .bind(spec_json)
         .bind(submitted_at)
         .bind(updated_at)
@@ -460,6 +468,13 @@ impl SqliteStateStore {
             .map_err(StorageError::from_sqlx)?
             .ok_or_else(|| missing_job(job_id))?;
         let mut job = decode_job(&job_row)?.into_job();
+        if job.spec().process_command().is_none() {
+            return Err(conflict(
+                "job",
+                job_id,
+                "agent does not support this execution type",
+            ));
+        }
         if job.status() != JobStatus::Pending {
             return Err(conflict(
                 "job",
@@ -1791,16 +1806,29 @@ async fn expire_assignment_in_transaction(
 
 fn decode_job(row: &SqliteRow) -> Result<StoredJob, StorageError> {
     let id = parse_field::<JobId>(row.try_get("id").map_err(StorageError::from_sqlx)?)?;
-    let spec_version: i64 = row
+    let version: i64 = row
         .try_get("spec_version")
         .map_err(StorageError::from_sqlx)?;
-    if spec_version != SPEC_VERSION {
+    if !matches!(version, PROCESS_VERSION | CONTAINER_VERSION) {
         return Err(StorageError::with_source(
             StorageErrorCode::InvalidData,
             UnsupportedSpecVersion,
         ));
     }
-    let spec: JobSpec = decode_json(row.try_get("spec_json").map_err(StorageError::from_sqlx)?)?;
+    let json = row.try_get("spec_json").map_err(StorageError::from_sqlx)?;
+    let spec = if version == PROCESS_VERSION {
+        JobSpec::from_legacy_process(decode_json(json)?)
+            .map_err(|error| StorageError::with_source(StorageErrorCode::InvalidData, error))?
+    } else {
+        let spec: JobSpec = decode_json(json)?;
+        if spec_version(&spec) != version {
+            return Err(StorageError::with_source(
+                StorageErrorCode::InvalidData,
+                UnsupportedSpecVersion,
+            ));
+        }
+        spec
+    };
     let status: String = row.try_get("status").map_err(StorageError::from_sqlx)?;
     let status = decode_status(&status)?;
     let submitted_at = decode_timestamp(
@@ -3767,5 +3795,67 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn mixed_spec_versions_survive_reopen_and_reject_mislabeled_data() {
+        let path = database_path();
+        let store = SqliteStateStore::open(&path).await.unwrap();
+        let process = pending_job(10);
+        let spec: JobSpec = serde_json::from_str(
+            r#"{"execution":{"type":"container","image":"demo","env":{"TOKEN":"private"}}}"#,
+        )
+        .unwrap();
+        let container = Job::new(JobId::new(), spec, Timestamp::from_unix_millis(11));
+        for job in [&process, &container] {
+            store.insert_pending_job(job).await.unwrap();
+        }
+        let versions: Vec<i64> =
+            sqlx::query_scalar("SELECT spec_version FROM jobs ORDER BY submitted_at_ms")
+                .fetch_all(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(versions, [1, 2]);
+        store.close().await;
+        let store = SqliteStateStore::open(&path).await.unwrap();
+        assert_eq!(
+            store.list_pending_jobs().await.unwrap(),
+            vec![process.clone(), container.clone()]
+        );
+        let agent = test_agent("550e8400-e29b-41d4-a716-446655440011", 11);
+        store.register_agent(&agent).await.unwrap();
+        let allocation = Allocation::new(
+            AllocationId::new(),
+            container.id(),
+            agent.id(),
+            NonZeroU32::MIN,
+            Timestamp::from_unix_millis(12),
+        );
+        assert_eq!(
+            store
+                .assign_allocation(allocation)
+                .await
+                .unwrap_err()
+                .code(),
+            StorageErrorCode::Conflict
+        );
+        assert_eq!(
+            store.get_agent(agent.id()).await.unwrap().availability(),
+            AgentAvailability::Idle
+        );
+        for (job, version) in [(&container, 1), (&process, 2), (&process, 3)] {
+            sqlx::query("UPDATE jobs SET spec_version=? WHERE id=?")
+                .bind(version)
+                .bind(job.id().to_string())
+                .execute(store.pool())
+                .await
+                .unwrap();
+            assert_eq!(
+                store.get_job(job.id()).await.unwrap_err().code(),
+                StorageErrorCode::InvalidData
+            );
+        }
+        store.close().await;
+        std::fs::remove_file(path).unwrap();
     }
 }
