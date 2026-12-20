@@ -36,6 +36,7 @@ impl Drop for TempDir {
 struct Recorder {
     events: Mutex<Vec<Value>>,
     replies: Mutex<VecDeque<u16>>,
+    duplicate: bool,
     notified: Notify,
     stops: Mutex<VecDeque<Value>>,
     polls: Mutex<usize>,
@@ -50,8 +51,14 @@ struct Server {
 }
 impl Server {
     async fn new(replies: &[u16]) -> Self {
+        Self::with_outcome(replies, false).await
+    }
+    async fn with_outcome(replies: &[u16], duplicate: bool) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let state = Arc::new(Recorder::default());
+        let state = Arc::new(Recorder {
+            duplicate,
+            ..Default::default()
+        });
         state.replies.lock().await.extend(replies);
         let client =
             AgentHttpClient::new(listener.local_addr().unwrap(), Duration::from_millis(150))
@@ -142,7 +149,7 @@ async fn record(
     (
         axum::http::StatusCode::from_u16(if status == 0 { 200 } else { status }).unwrap(),
         Json(if status == 200 || status == 0 {
-            json!({"outcome":"applied"})
+            json!({"outcome":if state.duplicate {"duplicate"} else {"applied"}})
         } else {
             json!({"code":"conflict","message":"private-server-error"})
         }),
@@ -585,6 +592,9 @@ mod containers {
     #[derive(Clone, Copy, PartialEq)]
     enum Scenario {
         Exit,
+        Success,
+        Duplicate,
+        CreateFailure,
         StartFailure,
         WaitFailure,
         Stop,
@@ -595,11 +605,15 @@ mod containers {
     async fn exercise(case: Scenario) {
         let e = Engine::new();
         let dir = TempDir::new();
-        let server = Server::new(&[]).await;
+        let server = Server::with_outcome(&[], case == Scenario::Duplicate).await;
         let waiting = Notify::new();
         let daemon = async {
             e.handshake().await;
             e.reply("/images/demo/json", 200, "{}").await;
+            if case == Scenario::CreateFailure {
+                e.reply("/containers/create", 500, ERROR).await;
+                return;
+            }
             e.reply("/containers/create", 201, r#"{"Id":"owned","Warnings":[]}"#)
                 .await;
             e.reply("/owned/attach", 101, "").await;
@@ -619,6 +633,9 @@ mod containers {
                         waiting.notify_one();
                         e.reply("/owned/stop?t=5", 204, "").await;
                         e.reply("/owned/wait", 200, "{\"StatusCode\":137}\n").await;
+                    }
+                    Scenario::Success | Scenario::Duplicate => {
+                        e.reply("/owned/wait", 200, "{\"StatusCode\":0}\n").await;
                     }
                     Scenario::WaitFailure => {
                         e.reply("/owned/wait", 500, ERROR).await;
@@ -670,13 +687,17 @@ mod containers {
         .await
         .unwrap();
         let events = server.state.events.lock().await.clone();
-        if case == Scenario::StartFailure {
+        if matches!(case, Scenario::CreateFailure | Scenario::StartFailure) {
             assert_eq!(events.len(), 1);
+            assert_eq!(events[0]["type"], "finished");
             assert_eq!(events[0]["result"]["type"], "spawn_failed");
         } else {
             assert_eq!(events.len(), 2);
             assert_eq!(events[0]["type"], "started");
             match case {
+                Scenario::Success | Scenario::Duplicate => {
+                    assert_eq!(events[1]["result"], json!({"type":"exited","exit_code":0}))
+                }
                 Scenario::Stop => assert_eq!(events[1]["reason"], "user_requested"),
                 Scenario::Shutdown => assert_eq!(events[1]["reason"], "agent_shutdown"),
                 Scenario::WaitFailure => {
@@ -686,6 +707,21 @@ mod containers {
             }
         }
         server.close().await;
+    }
+
+    #[tokio::test]
+    async fn successful_exit_reports_zero_after_removal() {
+        exercise(Scenario::Success).await;
+    }
+
+    #[tokio::test]
+    async fn duplicate_acknowledgements_do_not_repeat_execution_or_reports() {
+        exercise(Scenario::Duplicate).await;
+    }
+
+    #[tokio::test]
+    async fn failed_create_only_reports_spawn_failure() {
+        exercise(Scenario::CreateFailure).await;
     }
 
     #[tokio::test]
@@ -711,5 +747,64 @@ mod containers {
     #[tokio::test]
     async fn failed_removal_retains_exit_for_shutdown_retry() {
         exercise(Scenario::RemoveFailure).await;
+    }
+
+    // The HTTP recorder supplies stop commands and observes the actual runner's reports.
+    #[tokio::test]
+    #[ignore = "requires local Docker Engine and busybox:1.36.1 or registry access"]
+    async fn docker_engine_e2e() {
+        let dir = TempDir::new();
+        let (engine, _lease) = ContainerExecutor::startup(
+            std::path::Path::new("/var/run/docker.sock"),
+            &dir.0.join("state"),
+        )
+        .await
+        .unwrap();
+        let mut runner =
+            LifecycleRunner::new(Executor::new(&dir.0).unwrap(), Duration::from_millis(50))
+                .with_docker(engine);
+        for stop in [false, true] {
+            let server = Server::new(&[]).await;
+            let mut a = assignment(&dir, "exit", 0);
+            let mut input = json!({"type":"container","image":"busybox:1.36.1","command":"true"});
+            if stop {
+                input["command"] = json!("sleep");
+                input["args"] = json!(["30"]);
+                server.state.stops.lock().await.push_back(stop_command());
+            }
+            let execution: crate::transport::v1::ExecutionSpec =
+                serde_json::from_value(input).unwrap();
+            a.job.spec = JobSpecResponse::from(&execution.clone().into_job_spec().unwrap());
+            a.execution = Some(execution);
+            let result =
+                tokio::time::timeout(Duration::from_secs(180), runner.handle(&server.client, a))
+                    .await;
+            let cleanup =
+                tokio::time::timeout(Duration::from_secs(60), runner.shutdown(&server.client))
+                    .await;
+            let events = server.state.events.lock().await.clone();
+            server.close().await;
+            cleanup.unwrap().unwrap();
+            result.unwrap().unwrap();
+            runner
+                .docker
+                .as_ref()
+                .unwrap()
+                .assert_no_owned_containers()
+                .await;
+            assert_eq!(
+                events.len(),
+                2,
+                "expected started and terminal events, received {events:?}"
+            );
+            assert_eq!(events[0]["type"], "started");
+            if stop {
+                assert_eq!(events[1]["type"], "stopped");
+                assert_eq!(events[1]["reason"], "user_requested");
+            } else {
+                assert_eq!(events[1]["type"], "finished");
+                assert_eq!(events[1]["result"], json!({"type":"exited","exit_code":0}));
+            }
+        }
     }
 }

@@ -1052,7 +1052,12 @@ mod lifecycle_reporting_tests {
         };
         let response = AssignmentResponse::new(&assignment, Timestamp::from_unix_millis(150));
         let json = serde_json::to_value(&response).unwrap();
-        assert_eq!(json["execution"]["env"]["TOKEN"], "private-env-67");
+        assert_eq!(
+            json["execution"],
+            serde_json::json!({
+                "command":"fixture","args":[],"env":{"TOKEN":"private-env-67"},"working_dir":null
+            })
+        );
         assert_eq!(json["server_time"], 150);
         assert!(
             !serde_json::to_string(&response.job)

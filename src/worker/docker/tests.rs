@@ -9,6 +9,24 @@ use tokio::{
 
 pub(crate) struct Engine(UnixListener, std::path::PathBuf);
 impl ContainerExecutor {
+    pub(crate) async fn assert_no_owned_containers(&self) {
+        let options = ListContainersOptions {
+            all: true,
+            filters: Some(HashMap::from([(
+                "label".into(),
+                vec![format!("maestro.worker_instance_id={}", self.worker_id)],
+            )])),
+            ..Default::default()
+        };
+        let remaining = self
+            .engine
+            .list_containers(Some(options))
+            .await
+            .map_err(|error| DockerError::caused("docker_list_failed", error))
+            .unwrap();
+        assert!(remaining.is_empty(), "test worker still owns containers");
+    }
+
     async fn create(
         &self,
         spec: &JobSpec,
