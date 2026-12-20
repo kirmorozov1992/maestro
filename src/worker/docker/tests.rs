@@ -22,6 +22,9 @@ impl ContainerExecutor {
     }
 }
 impl Engine {
+    pub(crate) fn socket(&self) -> &Path {
+        &self.1
+    }
     pub(crate) async fn hold_request(&self) -> tokio::net::UnixStream {
         self.0.accept().await.unwrap().0
     }
@@ -34,6 +37,13 @@ impl Engine {
         let mut line = String::new();
         socket.read_line(&mut line).await.unwrap();
         assert!(line.contains(path), "{line} expected {path}");
+        if path.starts_with("/containers/json") {
+            assert!(
+                line.contains("maestro.managed%3Dtrue")
+                    && line.contains("maestro.worker_instance_id%3D"),
+                "{line}"
+            );
+        }
         let mut size = 0;
         loop {
             line.clear();
@@ -287,4 +297,152 @@ async fn pull_stream_failure_prevents_creation() {
     })
     .await
     .unwrap();
+}
+
+struct StateDir(std::path::PathBuf);
+impl StateDir {
+    fn new() -> Self {
+        Self(std::env::temp_dir().join(format!("maestro-state-{}", Uuid::new_v4())))
+    }
+}
+impl Drop for StateDir {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn identity_is_persistent_exclusive_and_never_replaces_invalid_state() {
+    use identity::Identity;
+    use std::os::unix::fs::PermissionsExt;
+    let dir = StateDir::new();
+    let path = dir.0.join("worker_instance_id");
+    let first = Identity::acquire(&dir.0).unwrap();
+    let id = first.id;
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), id.to_string());
+    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        Identity::acquire(&dir.0).err().unwrap().code(),
+        "docker_worker_in_use"
+    );
+    drop(first);
+    assert_eq!(Identity::acquire(&dir.0).unwrap().id, id);
+    std::fs::write(&path, b"broken").unwrap();
+    assert_eq!(
+        Identity::acquire(&dir.0).err().unwrap().code(),
+        "docker_worker_id_invalid"
+    );
+    assert_eq!(std::fs::read(path).unwrap(), b"broken");
+}
+
+#[test]
+fn identity_rejects_link_to_another_worker() {
+    use identity::Identity;
+    use std::os::unix::fs::{DirBuilderExt, symlink};
+    let dir = StateDir::new();
+    let other = StateDir::new();
+    let owner = Identity::acquire(&other.0).unwrap();
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir.0)
+        .unwrap();
+    symlink(
+        other.0.join("worker_instance_id"),
+        dir.0.join("worker_instance_id"),
+    )
+    .unwrap();
+    assert_eq!(
+        Identity::acquire(&dir.0).err().unwrap().code(),
+        "docker_worker_id_invalid"
+    );
+    assert_eq!(
+        std::fs::read_to_string(other.0.join("worker_instance_id")).unwrap(),
+        owner.id.to_string()
+    );
+}
+
+fn listed(id: &str, worker: Uuid) -> Value {
+    json!({"Id":id,"Labels":{"maestro.managed":"true","maestro.worker_instance_id":worker}})
+}
+
+#[tokio::test]
+async fn restart_reclaims_only_owned_containers_before_returning_executor() {
+    let dir = StateDir::new();
+    let other = StateDir::new();
+    let worker = identity::Identity::acquire(&dir.0).unwrap().id;
+    let second = identity::Identity::acquire(&other.0).unwrap();
+    assert_ne!(worker, second.id);
+    let e = Engine::new();
+    let daemon = async {
+        e.handshake().await;
+        let id = "a".repeat(64);
+        let exited = "b".repeat(64);
+        let body = json!([listed(&"c".repeat(64),second.id),{"Id":"untagged"},
+            {"Id":"unmanaged","Labels":{"maestro.worker_instance_id":worker}},
+            listed(&id,worker),listed(&exited,worker)]);
+        e.reply("/containers/json?all=true", 200, &body.to_string())
+            .await;
+        for (target, status) in [(&id, 204), (&exited, 304)] {
+            e.reply(&format!("/{target}/stop?t=5"), status, "").await;
+            e.reply(&format!("/{target}/wait"), 200, "{\"StatusCode\":137}\n")
+                .await;
+            e.reply(&format!("DELETE /v1.43/containers/{target}"), 204, "")
+                .await;
+        }
+    };
+    let agent = async {
+        let (executor, _lease) = ContainerExecutor::startup(&e.1, &dir.0).await.unwrap();
+        assert_eq!(executor.worker_id, worker);
+        assert_eq!(
+            ContainerExecutor::startup(&e.1, &dir.0)
+                .await
+                .err()
+                .unwrap()
+                .code(),
+            "docker_worker_in_use"
+        );
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::join!(agent, daemon);
+    })
+    .await
+    .unwrap();
+    assert_eq!(identity::Identity::acquire(&dir.0).unwrap().id, worker);
+}
+
+#[tokio::test]
+async fn cleanup_failure_aborts_startup_and_releases_lease() {
+    let dir = StateDir::new();
+    let worker = identity::Identity::acquire(&dir.0).unwrap().id;
+    for (id, expected) in [
+        ("invalid".to_owned(), "docker_orphan_id_invalid"),
+        ("d".repeat(64), "docker_stop_failed"),
+    ] {
+        let e = Engine::new();
+        let daemon = async {
+            e.handshake().await;
+            e.reply(
+                "/containers/json?all=true",
+                200,
+                &json!([listed(&id, worker)]).to_string(),
+            )
+            .await;
+            if id.len() == 64 {
+                e.reply("/stop?t=5", 500, ERROR).await;
+            }
+        };
+        let agent = async {
+            let error = ContainerExecutor::startup(&e.1, &dir.0)
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(format!("{error:?}"), expected);
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::join!(agent, daemon);
+        })
+        .await
+        .unwrap();
+        assert_eq!(identity::Identity::acquire(&dir.0).unwrap().id, worker);
+    }
 }

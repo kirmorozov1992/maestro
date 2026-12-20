@@ -1,4 +1,5 @@
 //! Unix Docker Engine adapter. Only the owner of the returned handle may stop or remove it.
+mod identity;
 use super::executor::CapturedOutput;
 use crate::domain::{AgentId, AllocationId, JobId, JobSpec};
 use bollard::{
@@ -7,8 +8,8 @@ use bollard::{
     errors::Error as EngineError,
     models::ContainerCreateBody,
     query_parameters::{
-        AttachContainerOptions, CreateImageOptions, InspectImageOptions, RemoveContainerOptions,
-        StopContainerOptions,
+        AttachContainerOptions, CreateImageOptions, InspectImageOptions, ListContainersOptions,
+        RemoveContainerOptions, StopContainerOptions,
     },
 };
 use futures_util::StreamExt;
@@ -86,7 +87,62 @@ pub(crate) struct ContainerExecutor {
 }
 
 impl ContainerExecutor {
-    pub(crate) async fn connect(socket: &Path, worker_id: Uuid) -> Result<Self, DockerError> {
+    pub(crate) async fn startup(
+        socket: &Path,
+        state_dir: &Path,
+    ) -> Result<(Self, impl Send + use<>), DockerError> {
+        let dir = state_dir.to_owned();
+        let lease = tokio::task::spawn_blocking(move || identity::Identity::acquire(&dir))
+            .await
+            .map_err(|e| DockerError::caused("docker_state_unavailable", e))??;
+        let executor = Self::connect(socket, lease.id).await?;
+        let count = executor.cleanup_orphans().await?;
+        tracing::info!(event = "agent_container_cleanup_complete", removed = count);
+        Ok((executor, lease))
+    }
+
+    // Only called before registration, under the exclusive worker lease.
+    async fn cleanup_orphans(&self) -> Result<usize, DockerError> {
+        let worker = self.worker_id.to_string();
+        let opts = ListContainersOptions {
+            all: true,
+            filters: Some(HashMap::from([(
+                "label".into(),
+                vec![
+                    "maestro.managed=true".into(),
+                    format!("maestro.worker_instance_id={worker}"),
+                ],
+            )])),
+            ..Default::default()
+        };
+        let containers = self
+            .engine
+            .list_containers(Some(opts))
+            .await
+            .map_err(|e| DockerError::caused("docker_list_failed", e))?;
+        let mut removed = 0;
+        for item in containers {
+            let Some(labels) = item.labels else { continue };
+            if labels.get("maestro.managed").map(String::as_str) != Some("true")
+                || labels.get("maestro.worker_instance_id") != Some(&worker)
+            {
+                continue;
+            }
+            // Never let a name, shortened ID or path select a different container.
+            let id = item
+                .id
+                .filter(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+                .ok_or_else(|| DockerError::new("docker_orphan_id_invalid"))?;
+            let mut orphan = RunningContainer::new(self.engine.clone(), id, Phase::Running);
+            timeout(Duration::from_secs(60), orphan.cleanup())
+                .await
+                .map_err(|e| DockerError::caused("docker_cleanup_timeout", e))??;
+            removed += 1;
+        }
+        Ok(removed)
+    }
+
+    async fn connect(socket: &Path, worker_id: Uuid) -> Result<Self, DockerError> {
         let path = socket
             .to_str()
             .filter(|p| socket.is_absolute() && !p.contains('\0') && !p.contains("://"))
@@ -208,15 +264,7 @@ impl ContainerExecutor {
             if id.is_empty() {
                 return Err(DockerError::new("docker_create_failed"));
             }
-            Ok(RunningContainer {
-                engine,
-                id,
-                phase: Phase::Created,
-                attachment: None,
-                stdout: CapturedOutput::default(),
-                stderr: CapturedOutput::default(),
-                drain_deadline: None,
-            })
+            Ok(RunningContainer::new(engine, id, Phase::Created))
         })
     }
 }
@@ -243,6 +291,18 @@ pub(crate) struct RunningContainer {
 }
 
 impl RunningContainer {
+    fn new(engine: Docker, id: String, phase: Phase) -> Self {
+        Self {
+            engine,
+            id,
+            phase,
+            attachment: None,
+            stdout: CapturedOutput::default(),
+            stderr: CapturedOutput::default(),
+            drain_deadline: None,
+        }
+    }
+
     pub(crate) fn stdout(&self) -> &CapturedOutput {
         &self.stdout
     }

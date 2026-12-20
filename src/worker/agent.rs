@@ -35,6 +35,10 @@ impl fmt::Display for AgentRuntimeError {
             Self::Logging(_) => formatter.write_str("agent logging could not be initialized"),
             Self::Runtime(_) => formatter.write_str("agent runtime could not be initialized"),
             Self::Shutdown(error) => fmt::Display::fmt(error, formatter),
+            #[cfg(unix)]
+            Self::Executor(ExecutorError::Docker(error)) => {
+                write!(formatter, "agent Docker handling failed: {}", error.code())
+            }
             Self::Executor(error) => {
                 write!(formatter, "agent process handling failed: {}", error.code())
             }
@@ -132,7 +136,7 @@ pub(crate) fn run(config: AgentConfig) -> Result<(), AgentRuntimeError> {
 async fn run_with_signal<Shutdown>(
     config: AgentConfig,
     shutdown: Shutdown,
-    #[cfg(unix)] docker: Option<(&std::path::Path, uuid::Uuid)>,
+    #[cfg(unix)] docker: Option<(&std::path::Path, &std::path::Path)>,
 ) -> Result<(), AgentRuntimeError>
 where
     Shutdown: Future<Output = Result<(), ShutdownError>> + Send,
@@ -140,14 +144,14 @@ where
     let executor = Executor::new(&config.working_dir).map_err(AgentRuntimeError::Executor)?;
     let runner = LifecycleRunner::new(executor, config.poll_interval);
     #[cfg(unix)]
-    let runner = if let Some((socket, worker_id)) = docker {
-        let engine = super::docker::ContainerExecutor::connect(socket, worker_id)
+    let (runner, _worker_lease) = if let Some((socket, state_dir)) = docker {
+        let (engine, lease) = super::docker::ContainerExecutor::startup(socket, state_dir)
             .await
             .map_err(ExecutorError::Docker)
             .map_err(AgentRuntimeError::Executor)?;
-        runner.with_docker(engine)
+        (runner.with_docker(engine), Some(lease))
     } else {
-        runner
+        (runner, None)
     };
     run_until_shutdown(config, shutdown, runner).await
 }
@@ -662,6 +666,36 @@ mod tests {
         assert_eq!(requests[1].method, Method::POST);
         assert_eq!(requests[1].path, format!("/v1/agents/{AGENT_ID}/heartbeat"));
         mock.stop().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn docker_list_failure_prevents_registration() {
+        let mock = MockServer::start(StatusCode::CREATED, []).await;
+        let engine = crate::worker::docker::tests::Engine::new();
+        let state = engine.socket().with_extension("state");
+        let daemon = async {
+            engine.handshake().await;
+            engine
+                .reply("/containers/json?all=true", 500, r#"{"message":"private"}"#)
+                .await;
+        };
+        let agent = super::run_with_signal(
+            agent_config(mock.address, Duration::from_millis(10)),
+            pending(),
+            Some((engine.socket(), &state)),
+        );
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(agent, daemon)
+        })
+        .await
+        .unwrap();
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("docker_list_failed"));
+        assert!(!error.contains("private"));
+        assert!(mock.state.requests.lock().await.is_empty());
+        mock.stop().await;
+        std::fs::remove_dir_all(state).unwrap();
     }
 
     #[tokio::test]
