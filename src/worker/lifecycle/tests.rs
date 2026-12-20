@@ -294,7 +294,7 @@ async fn rejected_or_ambiguous_start_reaps_child_and_holds_slot_without_terminal
             .await
             .is_err()
         );
-        assert!(runner.active.as_ref().unwrap().process.is_none());
+        assert!(runner.active.as_ref().unwrap().runtime.is_none());
         runner.shutdown(&server.client).await.unwrap();
         assert_eq!(server.events(1).await.len(), 1);
         server.close().await;
@@ -524,4 +524,192 @@ async fn exited_child_with_held_pipe_keeps_exit_result_when_stop_arrives() {
     assert!(process.stdout().drain_timed_out());
     assert!(process.id().is_none());
     server.close().await;
+}
+
+#[cfg(unix)]
+mod containers {
+    use super::*;
+    use crate::worker::docker::tests::Engine;
+
+    const ERROR: &str = r#"{"message":"private"}"#;
+
+    fn container(dir: &TempDir) -> AssignmentResponse {
+        let mut a = assignment(dir, "exit", 0);
+        let data: crate::transport::v1::ExecutionSpec =
+            serde_json::from_value(json!({"type":"container","image":"demo"})).unwrap();
+        a.job.spec = JobSpecResponse::from(&data.clone().into_job_spec().unwrap());
+        a.execution = Some(data);
+        a
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_create_recovers_id_and_removes_without_start() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let e = Engine::new();
+        let dir = TempDir::new();
+        let server = Server::new(&[]).await;
+        let creating = Notify::new();
+        let resumed = Notify::new();
+        let daemon = async {
+            e.handshake().await;
+            e.reply("/images/demo/json", 200, "{}").await;
+            let mut request = e.hold_request().await;
+            let mut buf = [0; 4096];
+            assert!(request.read(&mut buf).await.unwrap() > 0);
+            creating.notify_one();
+            resumed.notified().await;
+            let body = r#"{"Id":"owned","Warnings":[]}"#;
+            request.write_all(format!("HTTP/1.1 201 Created\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+            e.reply("DELETE /v1.43/containers/owned", 204, "").await;
+        };
+        let agent = async {
+            let mut runner =
+                LifecycleRunner::new(Executor::new(&dir.0).unwrap(), Duration::from_millis(5))
+                    .with_docker(e.client(uuid::Uuid::new_v4()).await);
+            tokio::select! {
+                result=runner.handle(&server.client,container(&dir))=>panic!("unexpected {result:?}"),
+                ()=creating.notified()=>{}
+            }
+            resumed.notify_one();
+            runner.shutdown(&server.client).await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(agent, daemon);
+        })
+        .await
+        .unwrap();
+        assert!(server.state.events.lock().await.is_empty());
+        server.close().await;
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Scenario {
+        Exit,
+        StartFailure,
+        WaitFailure,
+        Stop,
+        Shutdown,
+        RemoveFailure,
+    }
+
+    async fn exercise(case: Scenario) {
+        let e = Engine::new();
+        let dir = TempDir::new();
+        let server = Server::new(&[]).await;
+        let waiting = Notify::new();
+        let daemon = async {
+            e.handshake().await;
+            e.reply("/images/demo/json", 200, "{}").await;
+            e.reply("/containers/create", 201, r#"{"Id":"owned","Warnings":[]}"#)
+                .await;
+            e.reply("/owned/attach", 101, "").await;
+            assert!(server.state.events.lock().await.is_empty());
+            if case == Scenario::StartFailure {
+                e.reply("/owned/start", 500, ERROR).await;
+                e.reply("/owned/stop", 304, "").await;
+                e.reply("/owned/wait", 200, "{\"StatusCode\":0}\n").await;
+            } else {
+                e.reply("/owned/start", 204, "").await;
+                match case {
+                    Scenario::Stop | Scenario::Shutdown => {
+                        let _pending = e.hold_request().await;
+                        if case == Scenario::Stop {
+                            server.state.stops.lock().await.push_back(stop_command());
+                        }
+                        waiting.notify_one();
+                        e.reply("/owned/stop?t=5", 204, "").await;
+                        e.reply("/owned/wait", 200, "{\"StatusCode\":137}\n").await;
+                    }
+                    Scenario::WaitFailure => {
+                        e.reply("/owned/wait", 500, ERROR).await;
+                        e.reply("/owned/stop", 204, "").await;
+                        e.reply("/owned/wait", 200, "{\"StatusCode\":0}\n").await;
+                    }
+                    _ => {
+                        e.reply("/owned/wait", 200, "{\"StatusCode\":7}\n").await;
+                    }
+                }
+            }
+            if case == Scenario::RemoveFailure {
+                e.reply("DELETE /v1.43/containers/owned", 500, ERROR).await;
+            }
+            assert!(
+                server
+                    .state
+                    .events
+                    .lock()
+                    .await
+                    .iter()
+                    .all(|v| v["type"] == "started")
+            );
+            e.reply("DELETE /v1.43/containers/owned", 204, "").await;
+        };
+        let agent = async {
+            let mut runner =
+                LifecycleRunner::new(Executor::new(&dir.0).unwrap(), Duration::from_millis(5))
+                    .with_docker(e.client(uuid::Uuid::new_v4()).await);
+            let a = container(&dir);
+            match case {
+                Scenario::Shutdown => tokio::select! {
+                    result=runner.handle(&server.client,a)=>panic!("unexpected {result:?}"),
+                    ()=waiting.notified()=>{}
+                },
+                Scenario::RemoveFailure => {
+                    let err = runner.handle(&server.client, a).await.unwrap_err();
+                    assert_eq!(err.code(), "docker_remove_failed");
+                    assert_eq!(server.state.events.lock().await.len(), 1);
+                }
+                _ => run(&mut runner, &server.client, a).await,
+            }
+            runner.shutdown(&server.client).await.unwrap();
+            runner.shutdown(&server.client).await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(daemon, agent);
+        })
+        .await
+        .unwrap();
+        let events = server.state.events.lock().await.clone();
+        if case == Scenario::StartFailure {
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0]["result"]["type"], "spawn_failed");
+        } else {
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0]["type"], "started");
+            match case {
+                Scenario::Stop => assert_eq!(events[1]["reason"], "user_requested"),
+                Scenario::Shutdown => assert_eq!(events[1]["reason"], "agent_shutdown"),
+                Scenario::WaitFailure => {
+                    assert_eq!(events[1]["result"], json!({"type":"execution_failed"}))
+                }
+                _ => assert_eq!(events[1]["result"], json!({"type":"exited","exit_code":7})),
+            }
+        }
+        server.close().await;
+    }
+
+    #[tokio::test]
+    async fn report_real_exit_only_after_remove() {
+        exercise(Scenario::Exit).await;
+    }
+    #[tokio::test]
+    async fn failed_start_never_reports_started() {
+        exercise(Scenario::StartFailure).await;
+    }
+    #[tokio::test]
+    async fn failed_wait_cannot_become_success_during_cleanup() {
+        exercise(Scenario::WaitFailure).await;
+    }
+    #[tokio::test]
+    async fn user_stop_cancels_wait_and_removes_before_reporting() {
+        exercise(Scenario::Stop).await;
+    }
+    #[tokio::test]
+    async fn shutdown_resumes_cleanup_after_cancelled_wait() {
+        exercise(Scenario::Shutdown).await;
+    }
+    #[tokio::test]
+    async fn failed_removal_retains_exit_for_shutdown_retry() {
+        exercise(Scenario::RemoveFailure).await;
+    }
 }

@@ -5,13 +5,6 @@
 pub(crate) mod agent;
 pub(crate) mod client;
 #[cfg(unix)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "M11.4 connects the M11.3 Docker adapter to the agent lifecycle"
-    )
-)]
 pub(crate) mod docker;
 pub(crate) mod executor;
 pub(crate) mod launch_registry;

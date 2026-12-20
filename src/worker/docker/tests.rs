@@ -1,4 +1,5 @@
 use super::*;
+use crate::domain::AllocationSnapshot;
 use crate::domain::{AgentId, Allocation, AllocationId, JobId, Timestamp};
 use serde_json::{Value, json};
 use tokio::{
@@ -6,13 +7,29 @@ use tokio::{
     net::UnixListener,
 };
 
-struct Engine(UnixListener, std::path::PathBuf);
+pub(crate) struct Engine(UnixListener, std::path::PathBuf);
+impl ContainerExecutor {
+    async fn create(
+        &self,
+        spec: &JobSpec,
+        job: JobId,
+        allocation: AllocationId,
+        agent: AgentId,
+    ) -> Result<RunningContainer, DockerError> {
+        self.prepare_create(spec, job, allocation, agent)
+            .await?
+            .await
+    }
+}
 impl Engine {
-    fn new() -> Self {
+    pub(crate) async fn hold_request(&self) -> tokio::net::UnixStream {
+        self.0.accept().await.unwrap().0
+    }
+    pub(crate) fn new() -> Self {
         let path = std::env::temp_dir().join(format!("maestro-{}.sock", Uuid::new_v4()));
         Self(UnixListener::bind(&path).unwrap(), path)
     }
-    async fn reply(&self, path: &str, status: u16, data: &str) -> Value {
+    pub(crate) async fn reply(&self, path: &str, status: u16, data: &str) -> Value {
         let mut socket = BufReader::new(self.0.accept().await.unwrap().0);
         let mut line = String::new();
         socket.read_line(&mut line).await.unwrap();
@@ -48,7 +65,7 @@ impl Engine {
             serde_json::from_slice(&body).unwrap()
         }
     }
-    async fn handshake(&self) {
+    pub(crate) async fn handshake(&self) {
         for _ in 0..2 {
             self.reply(
                 "/version",
@@ -59,7 +76,7 @@ impl Engine {
         }
         self.reply("/_ping", 200, "OK").await;
     }
-    async fn client(&self, id: Uuid) -> ContainerExecutor {
+    pub(crate) async fn client(&self, id: Uuid) -> ContainerExecutor {
         ContainerExecutor::connect(&self.1, id).await.unwrap()
     }
 }
@@ -117,7 +134,7 @@ async fn pull_on_miss_create_attach_wait_and_remove() {
     let client = async {
         let c = e.client(worker).await;
         let job=serde_json::from_value(json!({"execution":{"type":"container","image":"demo","command":"echo","args":["x"],"env":{"KEY":"private"},"working_dir":"/app"}})).unwrap();
-        let mut h = c.create(&job, &a).await.unwrap();
+        let mut h = c.create(&job, a.job_id, a.id, a.agent_id).await.unwrap();
         h.start().await.unwrap();
         assert!(h.remove().await.is_err());
         assert_eq!(h.wait().await.unwrap(), 7);
@@ -154,7 +171,10 @@ async fn cached_defaults_stop_and_kill() {
     };
     let client = async {
         let c = e.client(Uuid::new_v4()).await;
-        let mut h = c.create(&spec(), &allocation()).await.unwrap();
+        let mut h = c
+            .create(&spec(), JobId::new(), AllocationId::new(), AgentId::new())
+            .await
+            .unwrap();
         h.start().await.unwrap();
         assert_eq!(h.stop().await.unwrap_err().code(), "docker_stop_failed");
         h.force_kill().await.unwrap();
@@ -186,7 +206,11 @@ async fn reject_old_api_and_redact_engine_failure() {
             "docker_api_version_mismatch"
         );
         let c = e.client(Uuid::new_v4()).await;
-        let err = c.create(&spec(), &allocation()).await.err().unwrap();
+        let err = c
+            .create(&spec(), JobId::new(), AllocationId::new(), AgentId::new())
+            .await
+            .err()
+            .unwrap();
         assert!(err.source().is_some());
         assert_eq!(
             format!("{err} {err:?}"),
@@ -215,7 +239,10 @@ async fn unconfirmed_start_can_be_cleaned_up_without_reporting_success() {
     };
     let client = async {
         let c = e.client(Uuid::new_v4()).await;
-        let mut h = c.create(&spec(), &allocation()).await.unwrap();
+        let mut h = c
+            .create(&spec(), JobId::new(), AllocationId::new(), AgentId::new())
+            .await
+            .unwrap();
         assert_eq!(h.start().await.unwrap_err().code(), "docker_start_failed");
         assert!(h.wait().await.is_err());
         assert!(h.remove().await.is_err());
@@ -248,7 +275,11 @@ async fn pull_stream_failure_prevents_creation() {
     };
     let client = async {
         let c = e.client(Uuid::new_v4()).await;
-        let err = c.create(&spec(), &allocation()).await.err().unwrap();
+        let err = c
+            .create(&spec(), JobId::new(), AllocationId::new(), AgentId::new())
+            .await
+            .err()
+            .unwrap();
         assert_eq!(format!("{err:?}"), "docker_pull_failed");
     };
     timeout(Duration::from_secs(5), async {

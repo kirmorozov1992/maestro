@@ -26,6 +26,8 @@ use tokio::{
 const OUTPUT_DRAIN_GRACE: Duration = Duration::from_secs(1);
 
 pub(crate) enum ExecutorError {
+    #[cfg(unix)]
+    Docker(super::docker::DockerError),
     WorkingDirectory(WorkingDirectoryError),
     InvalidCommand,
     InvalidArgument,
@@ -41,6 +43,8 @@ pub(crate) enum ExecutorError {
 impl ExecutorError {
     pub(crate) fn code(&self) -> &'static str {
         match self {
+            #[cfg(unix)]
+            Self::Docker(error) => error.code(),
             Self::WorkingDirectory(error) => error.code(),
             Self::InvalidCommand => "invalid_process_command",
             Self::InvalidArgument => "invalid_process_argument",
@@ -63,6 +67,8 @@ impl ExecutorError {
 impl fmt::Display for ExecutorError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
+            #[cfg(unix)]
+            Self::Docker(error) => return fmt::Display::fmt(error, formatter),
             Self::WorkingDirectory(error) => return fmt::Display::fmt(error, formatter),
             Self::InvalidCommand => "process command contains invalid data",
             Self::InvalidArgument => "process argument contains invalid data",
@@ -91,6 +97,8 @@ impl fmt::Debug for ExecutorError {
 impl Error for ExecutorError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            #[cfg(unix)]
+            Self::Docker(error) => Some(error),
             Self::WorkingDirectory(error) => Some(error),
             Self::RuntimeUnavailable(error) => Some(error),
             Self::Spawn(error) | Self::Wait(error) | Self::Terminate(error) => Some(error),

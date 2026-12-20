@@ -119,19 +119,36 @@ pub(crate) fn run(config: AgentConfig) -> Result<(), AgentRuntimeError> {
     runtime.block_on(async {
         let signals = ShutdownSignals::install().map_err(AgentRuntimeError::Shutdown)?;
         tracing::info!(event = "agent_started", server_addr = %config.server_addr);
-        run_with_signal(config, signals.wait()).await
+        run_with_signal(
+            config,
+            signals.wait(),
+            #[cfg(unix)]
+            None,
+        )
+        .await
     })
 }
 
 async fn run_with_signal<Shutdown>(
     config: AgentConfig,
     shutdown: Shutdown,
+    #[cfg(unix)] docker: Option<(&std::path::Path, uuid::Uuid)>,
 ) -> Result<(), AgentRuntimeError>
 where
     Shutdown: Future<Output = Result<(), ShutdownError>> + Send,
 {
     let executor = Executor::new(&config.working_dir).map_err(AgentRuntimeError::Executor)?;
     let runner = LifecycleRunner::new(executor, config.poll_interval);
+    #[cfg(unix)]
+    let runner = if let Some((socket, worker_id)) = docker {
+        let engine = super::docker::ContainerExecutor::connect(socket, worker_id)
+            .await
+            .map_err(ExecutorError::Docker)
+            .map_err(AgentRuntimeError::Executor)?;
+        runner.with_docker(engine)
+    } else {
+        runner
+    };
     run_until_shutdown(config, shutdown, runner).await
 }
 
@@ -293,10 +310,15 @@ pub(crate) async fn run_with_shutdown<Shutdown>(
 where
     Shutdown: Future<Output = ()> + Send,
 {
-    run_with_signal(config, async {
-        shutdown.await;
-        Ok(())
-    })
+    run_with_signal(
+        config,
+        async {
+            shutdown.await;
+            Ok(())
+        },
+        #[cfg(unix)]
+        None,
+    )
     .await
 }
 

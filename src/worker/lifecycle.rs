@@ -65,12 +65,24 @@ impl EventClock {
     }
 }
 
+#[cfg(unix)]
+use super::docker::{ContainerExecutor, DockerError, RunningContainer};
+
+enum Runtime {
+    Process(Box<RunningProcess>),
+    #[cfg(unix)]
+    Creating(std::pin::Pin<Box<dyn Future<Output = Result<RunningContainer, DockerError>> + Send>>),
+    #[cfg(unix)]
+    Container(Box<RunningContainer>),
+}
+
 struct ActiveAssignment {
     job_id: JobId,
     allocation_id: AllocationId,
     agent_id: AgentId,
     clock: EventClock,
-    process: Option<RunningProcess>,
+    runtime: Option<Runtime>,
+    result: Option<ProcessResultV1>,
     started_accepted: bool,
     terminal_attempted: bool,
     stop_reason: Option<StopReasonV1>,
@@ -100,7 +112,23 @@ impl ActiveAssignment {
         }
     }
     async fn cleanup(&mut self) -> Result<(), ExecutorError> {
-        if let Some(process) = self.process.as_mut() {
+        #[cfg(unix)]
+        {
+            self.complete_creation()
+                .await
+                .map_err(ExecutorError::Docker)?;
+            if let Some(Runtime::Container(container)) = &mut self.runtime {
+                // Shutdown may interrupt the last drain after exit was observed.
+                if container.exited() && self.result.is_none() && self.stop_reason.is_none() {
+                    self.result = Some(match container.wait().await {
+                        Ok(exit_code) => ProcessResultV1::Exited { exit_code },
+                        Err(_) => ProcessResultV1::ExecutionFailed {},
+                    });
+                }
+                container.cleanup().await.map_err(ExecutorError::Docker)?;
+            }
+        }
+        if let Some(Runtime::Process(process)) = self.runtime.as_mut() {
             // A completed wait (including a capture error) has already reaped
             // the child. Otherwise kill and reap explicitly before releasing it.
             if process.id().is_some() {
@@ -113,10 +141,10 @@ impl ActiveAssignment {
                 // Capture errors after successful reap do not undo cleanup.
             }
         }
-        self.process = None;
+        self.runtime = None;
         Ok(())
     }
-    async fn report(&self, client: &AgentHttpClient, event: AllocationEventRequest) -> bool {
+    async fn report(&mut self, client: &AgentHttpClient, event: AllocationEventRequest) -> bool {
         match client.report_event(self.allocation_id, event).await {
             Ok(response)
                 if matches!(
@@ -143,13 +171,33 @@ impl ActiveAssignment {
 
 pub(super) struct LifecycleRunner {
     executor: Executor,
+    #[cfg(unix)]
+    docker: Option<ContainerExecutor>,
     active: Option<ActiveAssignment>,
     poll_interval: Duration,
 }
 impl LifecycleRunner {
+    #[cfg(unix)]
+    pub(super) fn with_docker(mut self, docker: ContainerExecutor) -> Self {
+        self.docker = Some(docker);
+        self
+    }
+    fn supports_container(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.docker.is_some()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
     pub(super) fn new(executor: Executor, poll_interval: Duration) -> Self {
         Self {
             executor,
+            #[cfg(unix)]
+            docker: None,
             active: None,
             poll_interval,
         }
@@ -221,19 +269,100 @@ async fn wait_or_stop(
     }
 }
 
+#[cfg(unix)]
+impl ActiveAssignment {
+    // Keep the create request in the assignment until we obtain the ID, even
+    // when shutdown cancels handle() while the daemon is creating the container.
+    async fn complete_creation(&mut self) -> Result<(), DockerError> {
+        if let Some(Runtime::Creating(request)) = &mut self.runtime {
+            let created = request.await;
+            self.runtime = None;
+            self.runtime = Some(Runtime::Container(Box::new(created?)));
+        }
+        Ok(())
+    }
+
+    async fn execute_container(
+        &mut self,
+        engine: &ContainerExecutor,
+        spec: crate::domain::JobSpec,
+        client: &AgentHttpClient,
+        interval: Duration,
+    ) -> Result<AllocationEventRequest, ExecutorError> {
+        let (job, allocation, agent) = (self.job_id, self.allocation_id, self.agent_id);
+        let launch = async {
+            // Cancelling an image pull must never initiate a new create on shutdown.
+            let request = engine.prepare_create(&spec, job, allocation, agent).await?;
+            self.runtime = Some(Runtime::Creating(Box::pin(request)));
+            self.complete_creation().await?;
+            let Some(Runtime::Container(handle)) = &mut self.runtime else {
+                return pending().await;
+            };
+            handle.start().await
+        }
+        .await;
+        if let Err(error) = launch {
+            tracing::warn!(event="agent_container_launch_failed", job_id=%job, allocation_id=%allocation, agent_id=%agent, code=error.code());
+            self.cleanup().await?;
+            return Ok(self.finished(ProcessResultV1::SpawnFailed {}));
+        }
+        if !self.report(client, self.started()).await {
+            self.cleanup().await?;
+            return pending().await;
+        }
+        self.started_accepted = true;
+        let Some(Runtime::Container(handle)) = &mut self.runtime else {
+            return pending().await;
+        };
+        let outcome = tokio::select! {
+            biased;
+            status = handle.wait() => Some(status),
+            () = wait_for_stop(client, job, allocation, agent, interval) => None,
+        };
+        let outcome = match outcome {
+            None if handle.exited() => Some(handle.wait().await),
+            other => other,
+        };
+        tracing::debug!(event="agent_container_output_summary", job_id=%job, allocation_id=%allocation,
+            agent_id=%agent, stdout_bytes=handle.stdout().bytes().len(), stderr_bytes=handle.stderr().bytes().len(),
+            stdout_truncated=handle.stdout().is_truncated(), stderr_truncated=handle.stderr().is_truncated());
+        self.result = match outcome {
+            Some(Ok(exit_code)) => Some(ProcessResultV1::Exited { exit_code }),
+            Some(Err(error)) => {
+                tracing::warn!(event="agent_container_wait_failed", job_id=%job, allocation_id=%allocation, agent_id=%agent, code=error.code());
+                Some(ProcessResultV1::ExecutionFailed {})
+            }
+            None => {
+                self.stop_reason = Some(StopReasonV1::UserRequested);
+                None
+            }
+        };
+        self.cleanup().await?;
+        Ok(match self.result {
+            Some(result) => self.finished(result),
+            None => self.stopped(StopReasonV1::UserRequested),
+        })
+    }
+}
+
 impl AssignmentHandler for LifecycleRunner {
     async fn handle(
         &mut self,
         client: &AgentHttpClient,
         mut assignment: AssignmentResponse,
     ) -> Result<(), ExecutorError> {
+        if self.active.is_some() {
+            // Only shutdown may take over a cancelled assignment.
+            return pending().await;
+        }
         // Missing legacy execution data must never become a partially rebuilt job.
         let spec = assignment
             .execution
             .take()
             .and_then(|data| data.into_job_spec().ok());
         let valid = spec.as_ref().is_some_and(|spec| {
-            spec.process_command().is_some() && JobSpecResponse::from(spec) == assignment.job.spec
+            (spec.process_command().is_some() || self.supports_container())
+                && JobSpecResponse::from(spec) == assignment.job.spec
         });
         let Some(server_time) = assignment.server_time.filter(|_| valid) else {
             tracing::warn!(event="agent_assignment_execution_rejected", job_id=%assignment.job.id,
@@ -251,7 +380,8 @@ impl AssignmentHandler for LifecycleRunner {
             allocation_id: assignment.allocation.id,
             agent_id: assignment.allocation.agent_id,
             clock: EventClock::new(anchor),
-            process: None,
+            runtime: None,
+            result: None,
             started_accepted: false,
             terminal_attempted: false,
             stop_reason: None,
@@ -261,9 +391,24 @@ impl AssignmentHandler for LifecycleRunner {
         let Some(active) = self.active.as_mut() else {
             return pending().await;
         };
+        #[cfg(unix)]
+        if spec.image().is_some() {
+            let Some(engine) = self.docker.as_ref() else {
+                return pending().await;
+            };
+            let terminal = active
+                .execute_container(engine, spec, client, self.poll_interval)
+                .await?;
+            active.terminal_attempted = true;
+            if !active.report(client, terminal).await {
+                return pending().await;
+            }
+            self.active = None;
+            return Ok(());
+        }
         let terminal = match self.executor.spawn(&spec) {
             Ok(process) => {
-                active.process = Some(process);
+                active.runtime = Some(Runtime::Process(Box::new(process)));
                 if !active.report(client, active.started()).await {
                     active.cleanup().await?;
                     return pending().await;
@@ -273,7 +418,7 @@ impl AssignmentHandler for LifecycleRunner {
                     event = "agent_start_acknowledged", job_id = %active.job_id,
                     allocation_id = %active.allocation_id, agent_id = %active.agent_id
                 );
-                let Some(process) = active.process.as_mut() else {
+                let Some(Runtime::Process(process)) = active.runtime.as_mut() else {
                     return pending().await;
                 };
                 let outcome = wait_or_stop(
@@ -327,8 +472,12 @@ impl AssignmentHandler for LifecycleRunner {
             active.cleanup().await?;
             if active.started_accepted && !active.terminal_attempted {
                 active.terminal_attempted = true;
-                let event =
-                    active.stopped(active.stop_reason.unwrap_or(StopReasonV1::AgentShutdown));
+                let event = match active.result {
+                    Some(result) => active.finished(result),
+                    None => {
+                        active.stopped(active.stop_reason.unwrap_or(StopReasonV1::AgentShutdown))
+                    }
+                };
                 // Shutdown cannot retry or claim successful network delivery.
                 active.report(client, event).await;
             }

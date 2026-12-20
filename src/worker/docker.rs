@@ -1,6 +1,6 @@
 //! Unix Docker Engine adapter. Only the owner of the returned handle may stop or remove it.
 use super::executor::CapturedOutput;
-use crate::domain::{AllocationSnapshot, JobSpec};
+use crate::domain::{AgentId, AllocationId, JobId, JobSpec};
 use bollard::{
     API_DEFAULT_VERSION, Docker,
     container::{AttachContainerResults, LogOutput},
@@ -158,11 +158,16 @@ impl ContainerExecutor {
         .map_err(|e| DockerError::caused("docker_pull_timeout", e))?
     }
 
-    pub(crate) async fn create(
+    pub(crate) async fn prepare_create(
         &self,
         spec: &JobSpec,
-        allocation: &AllocationSnapshot,
-    ) -> Result<RunningContainer, DockerError> {
+        job_id: JobId,
+        allocation_id: AllocationId,
+        agent_id: AgentId,
+    ) -> Result<
+        impl Future<Output = Result<RunningContainer, DockerError>> + Send + use<>,
+        DockerError,
+    > {
         let image = spec
             .image()
             .ok_or_else(|| DockerError::new("docker_container_spec_required"))?;
@@ -183,9 +188,9 @@ impl ContainerExecutor {
             attach_stderr: Some(true),
             labels: Some(HashMap::from([
                 ("maestro.managed".into(), "true".into()),
-                ("maestro.job_id".into(), allocation.job_id.to_string()),
-                ("maestro.allocation_id".into(), allocation.id.to_string()),
-                ("maestro.agent_id".into(), allocation.agent_id.to_string()),
+                ("maestro.job_id".into(), job_id.to_string()),
+                ("maestro.allocation_id".into(), allocation_id.to_string()),
+                ("maestro.agent_id".into(), agent_id.to_string()),
                 (
                     "maestro.worker_instance_id".into(),
                     self.worker_id.to_string(),
@@ -193,23 +198,25 @@ impl ContainerExecutor {
             ])),
             ..Default::default()
         };
-        let id = self
-            .engine
-            .create_container(None, config)
-            .await
-            .map_err(|e| DockerError::caused("docker_create_failed", e))?
-            .id;
-        if id.is_empty() {
-            return Err(DockerError::new("docker_create_failed"));
-        }
-        Ok(RunningContainer {
-            engine: self.engine.clone(),
-            id,
-            phase: Phase::Created,
-            attachment: None,
-            stdout: CapturedOutput::default(),
-            stderr: CapturedOutput::default(),
-            drain_deadline: None,
+        let engine = self.engine.clone();
+        Ok(async move {
+            let id = engine
+                .create_container(None, config)
+                .await
+                .map_err(|e| DockerError::caused("docker_create_failed", e))?
+                .id;
+            if id.is_empty() {
+                return Err(DockerError::new("docker_create_failed"));
+            }
+            Ok(RunningContainer {
+                engine,
+                id,
+                phase: Phase::Created,
+                attachment: None,
+                stdout: CapturedOutput::default(),
+                stderr: CapturedOutput::default(),
+                drain_deadline: None,
+            })
         })
     }
 }
@@ -340,7 +347,7 @@ impl RunningContainer {
         self.wait().await
     }
 
-    pub(crate) async fn force_kill(&self) -> Result<(), DockerError> {
+    pub(crate) async fn force_kill(&mut self) -> Result<(), DockerError> {
         if !matches!(self.phase, Phase::Running | Phase::Starting) {
             return Err(DockerError::new("docker_invalid_state"));
         }
@@ -351,6 +358,20 @@ impl RunningContainer {
             }) => Ok(()),
             Err(e) => Err(DockerError::caused("docker_kill_failed", e)),
         }
+    }
+
+    pub(crate) fn exited(&self) -> bool {
+        matches!(self.phase, Phase::Exited(_))
+    }
+
+    pub(crate) async fn cleanup(&mut self) -> Result<(), DockerError> {
+        if matches!(self.phase, Phase::Running | Phase::Starting)
+            && let Err(error) = self.stop().await
+            && self.phase != Phase::UnconfirmedExit
+        {
+            return Err(error);
+        }
+        self.remove().await
     }
 
     pub(crate) async fn remove(&mut self) -> Result<(), DockerError> {
@@ -394,4 +415,4 @@ async fn observe_exit(engine: &Docker, id: &str) -> Result<i32, DockerError> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
