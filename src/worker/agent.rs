@@ -294,14 +294,21 @@ impl RegisteredAgent {
     }
 }
 
+// A verbose RUST_LOG must never enable Docker or HTTP wire payloads.
+fn agent_log_targets() -> tracing_subscriber::filter::Targets {
+    tracing_subscriber::filter::Targets::new().with_target("maestro", tracing::Level::TRACE)
+}
+
 fn initialize_logging() -> Result<(), AgentRuntimeError> {
+    use tracing_subscriber::prelude::*;
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
+    tracing_subscriber::registry()
+        .with(agent_log_targets())
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
         .try_init()
-        .map_err(AgentRuntimeError::Logging)
+        .map_err(|e| AgentRuntimeError::Logging(Box::new(e)))
 }
 
 // Test adapters keep deterministic unit-triggered shutdown separate from OS
@@ -666,6 +673,21 @@ mod tests {
         assert_eq!(requests[1].method, Method::POST);
         assert_eq!(requests[1].path, format!("/v1/agents/{AGENT_ID}/heartbeat"));
         mock.stop().await;
+    }
+
+    #[test]
+    fn verbose_filter_cannot_enable_engine_or_transport_logs() {
+        use tracing_subscriber::prelude::*;
+        let subscriber = tracing_subscriber::registry()
+            .with(super::agent_log_targets())
+            .with(tracing_subscriber::EnvFilter::new(
+                "trace,bollard::docker=trace",
+            ));
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(tracing::enabled!(target:"maestro::worker",tracing::Level::DEBUG));
+            assert!(!tracing::enabled!(target:"bollard::docker",tracing::Level::TRACE));
+            assert!(!tracing::enabled!(target:"hyper::proto",tracing::Level::DEBUG));
+        });
     }
 
     #[cfg(unix)]

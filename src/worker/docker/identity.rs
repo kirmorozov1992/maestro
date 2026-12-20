@@ -12,7 +12,19 @@ const NAME: &str = "worker_instance_id";
 
 pub(super) struct Identity {
     pub(super) id: Uuid,
-    _lease: File,
+    _lease: DirectoryLease,
+}
+
+struct DirectoryLease(File);
+
+impl Drop for DirectoryLease {
+    fn drop(&mut self) {
+        // A concurrent fork can keep a duplicate open until exec. Closing only
+        // our descriptor would delay release until the last copy disappears.
+        if self.0.unlock().is_err() {
+            tracing::warn!(event = "agent_state_unlock_failed");
+        }
+    }
 }
 
 impl Identity {
@@ -35,6 +47,7 @@ impl Identity {
             fs::TryLockError::WouldBlock => DockerError::new("docker_worker_in_use"),
             fs::TryLockError::Error(source) => io_error(source),
         })?;
+        let lease = DirectoryLease(lease);
         let path = dir.join(NAME);
         let id = match path.symlink_metadata() {
             Ok(meta) if meta.is_file() => {
@@ -67,11 +80,29 @@ impl Identity {
                 let cleanup = fs::remove_file(temp);
                 published.map_err(io_error)?;
                 cleanup.map_err(io_error)?;
-                lease.sync_all().map_err(io_error)?;
+                lease.0.sync_all().map_err(io_error)?;
                 id
             }
             Err(e) => return Err(io_error(e)),
         };
         Ok(Self { id, _lease: lease })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn releasing_owner_unlocks_even_with_a_duplicate_descriptor() {
+        let dir = std::env::temp_dir().join(format!("maestro-lock-{}", Uuid::new_v4()));
+        let owner = Identity::acquire(&dir).unwrap();
+        let id = owner.id;
+        let duplicate = owner._lease.0.try_clone().unwrap();
+        drop(owner);
+        let reopened = Identity::acquire(&dir);
+        drop(duplicate);
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(reopened.unwrap().id, id);
     }
 }

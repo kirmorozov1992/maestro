@@ -11,6 +11,99 @@ pub const MAX_WORKING_DIR_BYTES: usize = 4 * 1024;
 
 const MAX_IMAGE_BYTES: usize = 255;
 
+/// Restricted image reference accepted by Maestro. Pull a single tag or digest.
+pub(crate) struct ContainerImage<'a> {
+    pub(crate) reference: &'a str,
+    pub(crate) repository: &'a str,
+    pub(crate) selector: &'a str,
+}
+
+impl<'a> ContainerImage<'a> {
+    fn parse(reference: &'a str) -> Option<Self> {
+        let (named, digest) = match reference.split_once('@') {
+            Some((name, digest)) => {
+                let hex = digest.strip_prefix("sha256:")?;
+                if hex.len() != 64
+                    || !hex
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                {
+                    return None;
+                }
+                (name, Some(digest))
+            }
+            None => (reference, None),
+        };
+        let (repository, tag) = match named.rsplit_once(':') {
+            Some((name, tag)) if !tag.contains('/') => {
+                if tag.is_empty()
+                    || tag.len() > 128
+                    || tag.starts_with(['.', '-'])
+                    || !tag
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+                {
+                    return None;
+                }
+                (name, Some(tag))
+            }
+            _ => (named, None),
+        };
+        let path = match repository.split_once('/') {
+            Some((registry, path)) if registry.contains(['.', ':']) || registry == "localhost" => {
+                let host = if let Some((host, port)) = registry.split_once(':') {
+                    if !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().ok()? == 0 {
+                        return None;
+                    }
+                    host
+                } else {
+                    registry
+                };
+                if !host.split('.').all(|part| {
+                    !part.is_empty()
+                        && part.len() <= 63
+                        && !part.starts_with('-')
+                        && !part.ends_with('-')
+                        && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                }) {
+                    return None;
+                }
+                path
+            }
+            _ => repository,
+        };
+        if !path.split('/').all(valid_repository_component) {
+            return None;
+        }
+        Some(Self {
+            reference,
+            repository,
+            selector: digest.or(tag).unwrap_or("latest"),
+        })
+    }
+}
+
+fn valid_repository_component(mut part: &str) -> bool {
+    loop {
+        let rest = part.trim_start_matches(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit());
+        if rest == part {
+            return false;
+        }
+        if rest.is_empty() {
+            return true;
+        }
+        part = if rest.starts_with('-') {
+            rest.trim_start_matches('-')
+        } else if let Some(next) = rest.strip_prefix("__") {
+            next
+        } else if let Some(next) = rest.strip_prefix(['.', '_']) {
+            next
+        } else {
+            return false;
+        };
+    }
+}
+
 /// Raw input. A validated JobSpec is required before a job enters the queue.
 #[derive(Clone, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -70,6 +163,16 @@ impl fmt::Debug for ExecutionSpec {
 
 impl JobSpecInput {
     pub(crate) fn into_job_spec(self) -> Result<JobSpec, JobSpecError> {
+        let spec = self.into_stored_spec()?;
+        if spec.image().is_some() && spec.container_image().is_none() {
+            return Err(JobSpecError::InvalidExecution);
+        }
+        Ok(spec)
+    }
+
+    // SQLite v2 predates strict image parsing. Keep these rows readable for
+    // status and stop, while requiring the current parser before execution.
+    pub(crate) fn into_stored_spec(self) -> Result<JobSpec, JobSpecError> {
         let execution = match self {
             Self::Legacy(process) => ExecutionSpec::Process(process),
             Self::Tagged { execution } => execution,
@@ -139,6 +242,10 @@ impl JobSpec {
             ExecutionSpec::Process(process) => Some(&process.command),
             ExecutionSpec::Container { .. } => None,
         }
+    }
+
+    pub(crate) fn container_image(&self) -> Option<ContainerImage<'_>> {
+        ContainerImage::parse(self.image()?)
     }
 
     pub fn image(&self) -> Option<&str> {
@@ -659,6 +766,65 @@ mod tests {
     }
 
     #[test]
+    fn image_reference_checks_path_registry_tag_and_digest() {
+        let valid = |image: &str| {
+            serde_json::from_value::<JobSpec>(serde_json::json!({
+                "execution":{"type":"container","image":image}
+            }))
+        };
+        for invalid in [
+            "repo/../app",
+            "a/./b",
+            "a/_x",
+            "a/b.",
+            "a/b___c",
+            "BadName",
+            "repo:tag:tag",
+            "repo:-tag",
+            "a:65536/app",
+            "a:0/app",
+            "host:notaport/app",
+            "host..org/path",
+            "user:token@host/app",
+            "app@sha256:123",
+            "repo@x@y",
+            &format!("app:{}", "t".repeat(129)),
+            &format!("repo@sha256:{}", "Z".repeat(64)),
+        ] {
+            assert!(valid(invalid).is_err(), "{invalid}");
+        }
+        for ok in [
+            "example.org:443/team/a__b---c.d:V1",
+            "local/app",
+            "host:1/a",
+            "demo:_",
+            &"a".repeat(255),
+            &format!("demo:{}", "T".repeat(128)),
+        ] {
+            assert!(valid(ok).is_ok(), "{ok}");
+        }
+        let digest = format!("sha256:{}", "f".repeat(64));
+        let spec = valid(&format!("localhost:5000/team/demo:v1@{digest}")).unwrap();
+        let parsed = spec.container_image().unwrap();
+        assert_eq!(parsed.repository, "localhost:5000/team/demo");
+        assert_eq!(parsed.selector, digest);
+    }
+
+    #[test]
+    fn container_accepts_exact_byte_limits_and_rejects_overflow() {
+        use serde_json::json;
+        let payload = |extra| {
+            json!({"execution":{"type":"container","image":"demo",
+            "command":"x".repeat(MAX_COMMAND_BYTES),
+            "working_dir":format!("/{}","x".repeat(MAX_WORKING_DIR_BYTES-1)),
+            "args":["x".repeat(MAX_ARGUMENTS_BYTES-1)],
+            "env":{"A":"x".repeat(MAX_ENVIRONMENT_BYTES-3+extra)}}})
+        };
+        assert!(serde_json::from_value::<JobSpec>(payload(0usize)).is_ok());
+        assert!(serde_json::from_value::<JobSpec>(payload(1usize)).is_err());
+    }
+
+    #[test]
     fn tagged_process_normalizes_to_legacy_and_image_defaults_survive_roundtrip() {
         let process: JobSpec =
             serde_json::from_str(r#"{"execution":{"type":"process","command":"echo"}}"#).unwrap();
@@ -703,6 +869,17 @@ mod tests {
             json!({"env":{"X":"a\0b"}}),
             json!({"env":{"X":"a".repeat(MAX_ENVIRONMENT_BYTES)}}),
             json!({"privileged":true}),
+            json!({"binds":["/:/host"]}),
+            json!({"mounts":[{"source":"/var/run/docker.sock"}]}),
+            json!({"network_mode":"host"}),
+            json!({"devices":["/dev/test"]}),
+            json!({"cap_add":["ALL"]}),
+            json!({"HostConfig":{"Privileged":true}}),
+            json!({"registry_auth":"private"}),
+            json!({"pull_timeout":0}),
+            json!({"output_limit":999999}),
+            json!({"memory":1}),
+            json!({"cpu":1}),
             json!({"type":"unknown"}),
         ] {
             let mut execution = base.clone();

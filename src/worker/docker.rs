@@ -20,6 +20,8 @@ use uuid::Uuid;
 const STARTUP: Duration = Duration::from_secs(5);
 const PULL: Duration = Duration::from_secs(120);
 const STOP_GRACE: i32 = 5;
+// Fixed policy, never derived from a job or daemon response.
+const _: () = assert!(!PULL.is_zero() && PULL.as_secs() <= 120);
 const DRAIN: Duration = Duration::from_secs(1);
 
 pub(crate) struct DockerError {
@@ -174,10 +176,13 @@ impl ContainerExecutor {
         Ok(Self { engine, worker_id })
     }
 
-    async fn ensure_image(&self, image: &str) -> Result<(), DockerError> {
+    async fn ensure_image(
+        &self,
+        image: &crate::domain::ContainerImage<'_>,
+    ) -> Result<(), DockerError> {
         match self
             .engine
-            .inspect_image(image, None::<InspectImageOptions>)
+            .inspect_image(image.reference, None::<InspectImageOptions>)
             .await
         {
             Ok(_) => return Ok(()),
@@ -186,14 +191,9 @@ impl ContainerExecutor {
             }) => {}
             Err(e) => return Err(DockerError::caused("docker_image_inspect_failed", e)),
         }
-        // Explicit latest avoids Docker's all-tags pull for an unqualified name.
-        let (name, tag) = image
-            .split_once('@')
-            .or_else(|| image.rsplit_once(':').filter(|(_, tag)| !tag.contains('/')))
-            .unwrap_or((image, "latest"));
         let opts = CreateImageOptions {
-            from_image: Some(name.into()),
-            tag: Some(tag.into()),
+            from_image: Some(image.repository.into()),
+            tag: Some(image.selector.into()),
             ..Default::default()
         };
         timeout(PULL, async {
@@ -205,7 +205,7 @@ impl ContainerExecutor {
                 }
             }
             self.engine
-                .inspect_image(image, None::<InspectImageOptions>)
+                .inspect_image(image.reference, None::<InspectImageOptions>)
                 .await
                 .map_err(|e| DockerError::caused("docker_pull_failed", e))?;
             Ok(())
@@ -225,11 +225,11 @@ impl ContainerExecutor {
         DockerError,
     > {
         let image = spec
-            .image()
+            .container_image()
             .ok_or_else(|| DockerError::new("docker_container_spec_required"))?;
-        self.ensure_image(image).await?;
+        self.ensure_image(&image).await?;
         let config = ContainerCreateBody {
-            image: Some(image.to_owned()),
+            image: Some(image.reference.to_owned()),
             cmd: spec.command().map(|cmd| {
                 std::iter::once(cmd.to_owned())
                     .chain(spec.args().iter().cloned())

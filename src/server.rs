@@ -956,6 +956,14 @@ mod tests {
                 422,
             ),
             (
+                r#"{"execution":{"type":"container","image":"secret-value/../name"}}"#,
+                400,
+            ),
+            (
+                r#"{"execution":{"type":"container","image":"demo","HostConfig":{"Binds":["secret-value"]}}}"#,
+                422,
+            ),
+            (
                 r#"{"execution":{"type":"container","image":"demo","privileged":true}}"#,
                 422,
             ),

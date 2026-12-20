@@ -446,3 +446,22 @@ async fn cleanup_failure_aborts_startup_and_releases_lease() {
         assert_eq!(identity::Identity::acquire(&dir.0).unwrap().id, worker);
     }
 }
+
+#[tokio::test]
+async fn legacy_invalid_image_never_reaches_engine() {
+    let e = Engine::new();
+    let input: crate::domain::JobSpecInput = serde_json::from_value(json!({
+        "execution":{"type":"container","image":"demo/../app"}
+    }))
+    .unwrap();
+    let spec = input.into_stored_spec().unwrap();
+    let (_, client) = tokio::join!(e.handshake(), e.client(Uuid::new_v4()));
+    let result = tokio::select! {
+        _ = e.hold_request() => panic!("invalid image reached Docker"),
+        result = client.create(&spec,JobId::new(),AllocationId::new(),AgentId::new()) => result,
+    };
+    assert_eq!(
+        result.err().unwrap().code(),
+        "docker_container_spec_required"
+    );
+}

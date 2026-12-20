@@ -1820,7 +1820,9 @@ fn decode_job(row: &SqliteRow) -> Result<StoredJob, StorageError> {
         JobSpec::from_legacy_process(decode_json(json)?)
             .map_err(|error| StorageError::with_source(StorageErrorCode::InvalidData, error))?
     } else {
-        let spec: JobSpec = decode_json(json)?;
+        let spec = decode_json::<crate::domain::JobSpecInput>(json)?
+            .into_stored_spec()
+            .map_err(|error| StorageError::with_source(StorageErrorCode::InvalidData, error))?;
         if spec_version(&spec) != version {
             return Err(StorageError::with_source(
                 StorageErrorCode::InvalidData,
@@ -3795,6 +3797,25 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn pre_validation_v2_images_remain_readable_but_not_executable() {
+        let path = database_path();
+        let store = SqliteStateStore::open(&path).await.unwrap();
+        let job = pending_job(10);
+        store.insert_pending_job(&job).await.unwrap();
+        let json = r#"{"execution":{"type":"container","image":"demo/../app"}}"#;
+        sqlx::query("UPDATE jobs SET spec_version=2,spec_json=?")
+            .bind(json)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let jobs = store.list_pending_jobs().await.unwrap();
+        assert_eq!(jobs[0].spec().image(), Some("demo/../app"));
+        assert!(jobs[0].spec().container_image().is_none());
+        store.close().await;
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]

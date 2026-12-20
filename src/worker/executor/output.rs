@@ -4,6 +4,7 @@ use std::{fmt, io, sync::Arc};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 pub(super) const OUTPUT_LIMIT_BYTES: usize = 64 * 1024;
+const _: () = assert!(OUTPUT_LIMIT_BYTES > 0 && OUTPUT_LIMIT_BYTES <= 65_536);
 const READ_CHUNK_BYTES: usize = 8 * 1024;
 
 #[derive(Default)]
