@@ -6,6 +6,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 pub(super) const OUTPUT_LIMIT_BYTES: usize = 64 * 1024;
 const READ_CHUNK_BYTES: usize = 8 * 1024;
 
+#[derive(Default)]
 pub(crate) struct CapturedOutput {
     bytes: Vec<u8>,
     truncated: bool,
@@ -13,6 +14,17 @@ pub(crate) struct CapturedOutput {
 }
 
 impl CapturedOutput {
+    pub(crate) fn append(&mut self, chunk: &[u8]) {
+        let kept = (OUTPUT_LIMIT_BYTES - self.bytes.len()).min(chunk.len());
+        self.bytes.extend_from_slice(&chunk[..kept]);
+        self.truncated |= kept < chunk.len();
+    }
+
+    pub(crate) fn mark_timeout(&mut self) {
+        self.truncated = true;
+        self.drain_timed_out = true;
+    }
+
     /// The collected prefix. It may be partial until wait/cleanup completes.
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.bytes
@@ -67,8 +79,7 @@ impl<Reader> BoundedCapture<Reader> {
 
     pub(super) fn close_on_timeout(&mut self) {
         if self.reader.take().is_some() {
-            self.output.truncated = true;
-            self.output.drain_timed_out = true;
+            self.output.mark_timeout();
         }
     }
 }
@@ -83,10 +94,7 @@ impl<Reader: AsyncRead + Unpin> BoundedCapture<Reader> {
                     break;
                 }
                 Ok(count) => {
-                    let remaining = OUTPUT_LIMIT_BYTES - self.output.bytes.len();
-                    let kept = remaining.min(count);
-                    self.output.bytes.extend_from_slice(&chunk[..kept]);
-                    self.output.truncated |= kept < count;
+                    self.output.append(&chunk[..count]);
                     // Continue draining even when no capacity remains. Closing
                     // or ignoring this pipe could block the child or cause SIGPIPE.
                 }
